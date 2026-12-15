@@ -69,6 +69,8 @@ to filter weakly supported backgrounds and disconnected fragments. For
 difficult gaps, [compare stereo pairs across missing rays](docs/completion.md)
 before baking. Completion labels stereo-confirmed fits, inferred vertices
 and rim anchors in a [separate array](docs/completion.md#vertex-provenance).
+Use [`meshsplat-audit`](docs/completion.md#evaluating-the-result) to check each
+group for depth conflicts, optionally excluding the cameras used for fitting.
 For close-range views, [MVD1 streaming](docs/lod.md) adds
 two levels of measured edge displacement in independently downloadable
 patches. Optional [photo tiles](docs/photos.md) provide sharper image

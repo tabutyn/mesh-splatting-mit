@@ -129,6 +129,45 @@ distance beyond the pre-triangulation limit.
 
 ## Evaluating the result
 
+Check the added vertices against the original confidence-masked camera
+depths. Supply the same voxel size as the fusion run, in calibration units.
+Here the example pitch is 0.05.
+
+```sh
+meshsplat-audit data/scene runs/recovered runs/depths --voxel-size 0.05
+meshsplat-audit data/scene runs/recovered runs/depths --voxel-size 0.05 --exclude-used
+```
+
+The command verifies both hashes and prints JSON without modifying the mesh.
+It groups added vertices by role. Shared anchors count once as anchors.
+Each optical center casts at most one vote per vertex. A match must be within
+the larger of two voxels and 1.2% of projected camera depth. A measured depth
+farther away is a free-space conflict. A nearer surface may hide the vertex.
+Both occlusions and missing depths abstain. The default confidence floor is
+0.1. Use `--min-confidence` to match a different fusion setting.
+
+| Field | Count of vertices in the group |
+| --- | --- |
+| `at_least_two` | At least two centers agree. |
+| `no_votes` | No agreement and no free-space conflict. |
+| `more_conflicts` | More centers disagree than agree. |
+| `strong_conflicts` | At least three more centers disagree than agree. |
+
+Counts can overlap. For example, two matches and five conflicts count in
+three rows. Inspect conflicts even when the projected hole disappears.
+The stereo label describes the fit to the matching cost volume. It does
+not guarantee agreement with the original depth maps.
+
+`--exclude-used` removes the centers of the reference and every stereo
+pair in **any accepted increment**, including other rotations at those
+centers. Use the same COLMAP model and image names as during completion.
+Pair indices refer to the sorted frame list. The report gives the number
+of eligible maps, excluded maps and distinct eligible viewpoints. With no
+added vertices, no maps are scanned. With additions but no eligible maps,
+the command reports an error. Remaining depth maps can still share photos
+and calibration with the reconstruction. An independent accuracy test
+requires a separate capture or ground truth.
+
 For a coverage comparison, fix the camera resolution, masks and evaluation
 region before running recovery. For each view, report the number of
 eligible rays and the fraction hitting any triangle separately for the

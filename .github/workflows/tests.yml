@@ -34,6 +34,7 @@ jobs:
       - run: python -c "from meshsplat.lod import read_base; assert len(read_base('runs/scene.mvm').faces)"
       - run: meshsplat-support --help
       - run: meshsplat-complete --help
+      - run: meshsplat-audit --help
       - run: meshsplat-lod encode runs/scene.mvm runs/demo/scene runs/depths --target 512 --out runs/detail
       - run: meshsplat-photos fit runs/scene.mvm runs/demo/scene --resolution 16 --out runs/samples
       - run: meshsplat-photos pack runs/scene.mvm runs/detail/manifest.json runs/samples --out runs/stream

@@ -111,12 +111,15 @@ def _center_key(camera, pitch):
     return tuple(np.round(camera.center/pitch, decimals=6))
 
 
-def measure(vertices, maps, landmarks, *, pitch, progress=None, keep_duplicate_tracks=False):
+def measure(vertices, maps, landmarks, *, pitch, progress=None, keep_duplicate_tracks=False,
+            require_agreement=True):
     """Gather evidence from a sequence of calibrated, confidence-masked maps.
 
     Maps sharing an optical center must be consecutive and count once.
     At coincident viewpoints a matching depth takes precedence over a contrary
     reading. Missing depths contribute neither agreement nor free-space evidence.
+    A diagnostic subset can legitimately have no matches. Surface filtering
+    requires at least one agreement by default.
     """
     vertices = np.asarray(vertices, dtype=float)
     if (not np.isfinite(pitch) or pitch <= 0 or vertices.ndim != 2 or
@@ -151,7 +154,9 @@ def measure(vertices, maps, landmarks, *, pitch, progress=None, keep_duplicate_t
             consumed += 1
             if progress:
                 progress(consumed)
-    if not seen or not agreement.any():
+    if not seen:
+        raise ValueError("No eligible calibrated depth maps")
+    if require_agreement and not agreement.any():
         raise ValueError("No calibrated depth agrees with the mesh")
     spread = np.zeros(n, np.float32)
     for lo in range(0, n, 65536):
