@@ -1,5 +1,24 @@
 import assert from 'node:assert/strict';
 import {selectDetail} from '../web/select.mjs';
+import {MeshTransition} from '../web/multiview-transition.mjs';
+
+const transition=new MeshTransition(200);
+assert.deepEqual(transition.advance(2,0,50),{level:0,amount:0,active:false});
+assert.deepEqual(transition.advance(2,1,0),{level:1,amount:0,active:true});
+for(let i=0;i<4;i++)transition.advance(2,1,50);
+assert.deepEqual(transition.advance(2,1,1000),{level:1,amount:1,active:false});
+assert.deepEqual(transition.advance(2,2,5000),{level:2,amount:.15625,active:true});
+assert.deepEqual(transition.advance(2,2,50),{level:2,amount:.5,active:true});
+assert.deepEqual(transition.advance(0,2,0),{level:2,amount:.5,active:true});
+assert.deepEqual(transition.advance(0,2,50),{level:2,amount:.15625,active:true});
+assert.deepEqual(transition.advance(0,2,50),{level:1,amount:1,active:true});
+for(let i=0;i<4;i++)transition.advance(0,2,50);
+assert.deepEqual(transition.advance(0,2,10),{level:0,amount:0,active:false});
+assert.deepEqual(new MeshTransition(0).advance(2,2,0),{level:2,amount:1,active:false});
+for(const args of [[3,2,10],[1,-1,50],[1,2,NaN],[0,2,-1]]) {
+  assert.throws(()=>transition.advance(...args),RangeError);
+}
+assert.throws(()=>new MeshTransition(-1),RangeError);
 
 const level = (triangles, bytes, width) => ({
   triangles, bytes, texture: {width, height:width, bytes:width * 3},

@@ -6,6 +6,7 @@ poses stay in calibration coordinates. Only the mesh changes units.
 
 import argparse
 from dataclasses import dataclass
+from functools import lru_cache
 import hashlib
 from io import BytesIO
 import json
@@ -87,8 +88,43 @@ class Visibility:
         return labels
 
 
-def score_faces(mesh, photo, labels):
+def _focus_cpu(photo, x, y):
+    gray = photo.rgb.mean(2, dtype=np.float32)
+    contrast = np.abs(ndi.laplace(gray))
+    if photo.mask is None:
+        return ndi.uniform_filter(contrast, 7)[y, x]
+    # A mask boundary can have intense contrast against water or sky.
+    # Only count Laplacian responses whose whole stencil is foreground.
+    interior = ndi.binary_erosion(photo.mask)
+    n = ndi.uniform_filter(interior.astype("f"), 7)[y, x]
+    return ndi.uniform_filter(contrast * interior, 7)[y, x] / np.maximum(n, .25)
+
+
+def _focus_cuda(photo, x, y):
+    """Evaluate the same filter at candidate pixels without a full focus image."""
+    from .cuda import cupy
+    if not len(x):
+        return np.empty(0, "f")
+    if photo.rgb.dtype != np.uint8:
+        return _focus_cpu(photo, x, y)
+    c = photo.camera
+    if (c.width*c.height >= 2**31-32 or len(x) >= 2**31-256 or x.ndim != 1 or
+            x.dtype.kind not in "iu" or y.dtype.kind not in "iu" or
+            x.shape != y.shape or np.any((x < 0) | (x >= c.width) | (y < 0) | (y >= c.height))):
+        raise ValueError("Invalid camera dimensions or focus sample positions")
+    cp = cupy()
+    rgb, mask = _device_pixels(photo)
+    centers = cp.asarray(y.astype(np.int32, copy=False)*c.width+x.astype(np.int32, copy=False))
+    out = cp.empty(len(x), cp.float32)
+    _photo_kernel("focus_samples")(((len(x)+255)//256,), (256,), (
+        np.int32(len(x)), np.int32(c.width), np.int32(c.height), centers, rgb, mask, out))
+    return out.get()
+
+
+def score_faces(mesh, photo, labels, *, backend="cpu"):
     """Score real foreground pixels, projected area, foreshortening and focus."""
+    if backend not in ("cpu", "cuda"):
+        raise ValueError("Expected cpu or cuda")
     c = photo.camera
     hits = labels >= 0
     if photo.mask is not None:
@@ -122,16 +158,7 @@ def score_faces(mesh, photo, labels):
     coverage = np.minimum(1., counts[ids[i]] / np.maximum(1., area))
     border = np.minimum.reduce([u[i], v[i], c.width-u[i], c.height-v[i]])
     guard = np.minimum(1., border / (.06*min(c.width, c.height)))
-    gray = photo.rgb.mean(2, dtype=np.float32)
-    contrast = np.abs(ndi.laplace(gray))
-    if photo.mask is None:
-        focus = ndi.uniform_filter(contrast, 7)[y, x]
-    else:
-        # A mask boundary can have intense contrast against water or sky.
-        # Only count Laplacian responses whose whole stencil is foreground.
-        interior = ndi.binary_erosion(photo.mask)
-        n = ndi.uniform_filter(interior.astype("f"), 7)[y, x]
-        focus = ndi.uniform_filter(contrast * interior, 7)[y, x] / np.maximum(n, .25)
+    focus = _focus_cuda(photo, x, y) if backend == "cuda" else _focus_cpu(photo, x, y)
     # Let detail break ties without rewarding noise or high-contrast edges
     # enough to outweigh an occlusion, a poor angle or an undersampled image.
     sharp = .86 + .28 * focus / (focus + 6.)
@@ -222,7 +249,7 @@ def rank(mesh, frames, photo_root, backend, *, progress=None, sources=4, smooth=
     render = Visibility(mesh, backend)
     for i, frame in enumerate(frames):
         photo = read_photo(photo_root, frame)
-        ids, quality, samples = score_faces(mesh, photo, render(photo.camera))
+        ids, quality, samples = score_faces(mesh, photo, render(photo.camera), backend=backend)
         _offer(indices, scores, sizes, i, ids, quality, samples)
         if progress:
             progress(i+1, len(ids))
@@ -279,6 +306,62 @@ def _capture(mesh, faces, photo, depth, weights):
     return rgba
 
 
+@lru_cache(maxsize=2)
+def _photo_kernel(name):
+    from .cuda import cupy
+    # Preserve the NumPy rounding points, especially before nearest-even
+    # byte conversion and at the threshold for a partially visible sample.
+    code = Path(__file__).with_suffix(".cu").read_text(encoding="utf-8")
+    return cupy().RawKernel(code, name, options=("--fmad=false",))
+
+
+def _device_pixels(photo):
+    from .cuda import cupy
+    cp = cupy()
+    shape = (photo.camera.height, photo.camera.width)
+    if photo.rgb.shape != (*shape, 3) or photo.mask is not None and photo.mask.shape != shape:
+        raise ValueError("Photo or mask size differs from its calibrated dimensions")
+    rgb = cp.asarray(photo.rgb, dtype=cp.uint8, order="C")
+    mask = (np.uint64(0) if photo.mask is None else
+            cp.asarray(photo.mask, dtype=cp.bool_, order="C"))
+    return rgb, mask
+
+
+class _DevicePhoto:
+    """Keep one photograph, its optional mask and its packed visibility on CUDA."""
+
+    def __init__(self, photo, hits):
+        from .cuda import cupy
+        cp = cupy()
+        self.camera = c = photo.camera
+        if hits.dtype != cp.uint64 or hits.size != c.width*c.height or not hits.flags.c_contiguous:
+            raise ValueError("Expected a packed CUDA visibility buffer for this camera")
+        self.hits = hits
+        self.rgb, self.mask = _device_pixels(photo)
+
+    def capture(self, mesh, faces, weights):
+        from .cuda import cupy
+        cp = cupy()
+        c = self.camera
+        count = len(faces)*len(weights)
+        if (weights.shape != (len(weights), 3) or weights.dtype != cp.float64
+                or not weights.flags.c_contiguous or count >= 2**31 - 256):
+            raise ValueError("Invalid CUDA photo sampling grid")
+        if not count:
+            return np.empty((len(faces), len(weights), 4), np.uint8)
+        # Match Camera.project's separate extrinsic and intrinsic transforms.
+        # Reusing the rasterizer's precombined matrix can lose precision in
+        # large translated scenes. Only three corners per face are uploaded.
+        corners = c.project(mesh.vertices[mesh.faces[faces].ravel()])
+        h = cp.asarray(corners, dtype=cp.float64, order="C")
+        out = cp.empty((len(faces), len(weights), 4), cp.uint8)
+        tolerance = np.float32(min(.03, 2.5/min(c.fx, c.fy)))
+        _photo_kernel("capture_samples")(((count+255)//256,), (256,), (
+            np.int32(count), np.int32(len(weights)), np.int32(c.width), np.int32(c.height),
+            tolerance, h, weights, self.hits, self.rgb, self.mask, out))
+        return out.get()
+
+
 def _table(selected, n_frames, resolution, dest):
     if dest.exists():
         raise FileExistsError(dest)
@@ -310,18 +393,36 @@ def capture(mesh, frames, photo_root, backend, selected, resolution, dest, *, pr
             raise ValueError("Check views must differ from the chosen source")
         tables.append(_table(peers, len(frames), 6, dest.with_name("checks.npy")))
     render = Visibility(mesh, backend)
+    if render.device is not None:
+        from .cuda import cupy
+        cp = cupy()
+        tables = [(cp.asarray(w, dtype=cp.float64, order="C"), out, ids, bounds)
+                  for w, out, ids, bounds in tables]
     for i, frame in enumerate(frames):
         if not any(b[i+1] > b[i] for _, _, _, b in tables):
             continue
         photo = read_photo(photo_root, frame)
-        _, depth = render(photo.camera, with_depth=True)
+        if render.device is None:
+            _, depth = render(photo.camera, with_depth=True)
+            device_photo = None
+        else:
+            # The upper half of each raster key holds inverse camera Z.
+            # Keep the full-resolution buffer on device for both tables.
+            hits, pixels = render.device.hits(photo.camera)
+            del pixels
+            device_photo = _DevicePhoto(photo, hits)
+            del hits
         total = 0
         for weights, output, order, boundaries in tables:
             ids = order[boundaries[i]:boundaries[i+1]]
             total += len(ids)
             for j in range(0, len(ids), 2048):
                 group = ids[j:j+2048]
-                output[group] = _capture(mesh, group, photo, depth, weights)
+                if device_photo is None:
+                    output[group] = _capture(mesh, group, photo, depth, weights)
+                else:
+                    output[group] = device_photo.capture(mesh, group, weights)
+        del device_photo
         if progress:
             progress(i+1, total)
     for _, output, _, _ in tables:

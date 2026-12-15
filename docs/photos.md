@@ -28,6 +28,13 @@ These must be uncropped, undistorted versions of the same photos, with
 identical names and aspect ratios. The calibration resolution can differ.
 Do not mix arbitrary photographs that merely have similar dimensions.
 
+With `--backend cuda`, focus scoring evaluates the masked sharpness filter
+at candidate centers. The capture pass keeps one image, its mask and
+the rasterized depth buffer on the device while sampling both the primary
+and check charts. Individual bilinear taps still need valid foreground
+and compatible depth. The CPU backend uses the same visibility and
+rounding rules and requires no CUDA installation.
+
 ## Source selection
 
 The first pass tests foreground masks, visible pixel count, face orientation,

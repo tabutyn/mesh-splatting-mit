@@ -107,6 +107,60 @@ camera groups before enabling expansion. Compare new measurements against
 the linear midpoint using held-out estimates. More observations can
 increase storage and processing time without improving agreement.
 
+## Comparing curvature within each camera pair
+
+Pass `paired_curvature=True` or `--paired-curvature` to reuse previously
+rejected profiles. Suppose a particular baseline estimates the three
+normal depths as (a,m,b), in edge lengths. Its curvature estimate is
+`m - (a + b)/2`. Adding a constant or a linear trend to all three samples
+leaves this value unchanged. This can recover relief when two cameras
+disagree about registration while observing the same bend.
+
+The estimator runs only after the usual search and any additional
+baselines. It retains only **complete triples** of successful photometric
+matches from a single baseline. A missing endpoint disqualifies the
+entire triple. Each camera pair votes once. At least two complete profiles
+and a strict majority of all complete profiles must fall within 0.06 edge
+lengths of the median curvature. The absolute inlier mean must be at most
+0.22 edge lengths. A mean below 0.035 edge lengths or twice its estimated
+standard error gives a measured zero. Otherwise the encoder uses half the
+mean, so this pass can move a midpoint by at most 11% of its edge length.
+All three original correlation tests, masks, visibility and baseline
+separation checks still apply. This pass needs no additional image warps.
+
+The `paired_curvature` statistics show the number of unresolved edges
+tested, the subset with `two_complete` or more profiles, the subset
+`supported` by the consensus, and how many `moved` before encoding.
+
+## Retrying at a finer image scale
+
+If higher-resolution originals are available, pass
+`fallback_photo_root=originals` and optionally `fallback_image_size=2560`.
+The higher-resolution directory must have the same calibration, framing,
+image names and masks. Each effective image dimension must increase.
+The matcher retains every accepted result from the first scale, including
+zeros. It repeats the full stereo search at the second scale only for
+unresolved edges and applies a further factor of 0.5 to newly recovered
+offsets. Two resolutions of one image never count as two camera views.
+The factor multiplies any gain from a paired or additional-camera pass.
+
+The top-level counts include each edge once. The `higher_resolution`
+breakdown counts edges sent to the second scale, newly supported edges
+and new nonzero displacements. The `fallback` and `paired_curvature`
+breakdowns describe the first scale. For equal input endpoints the second
+scale cannot change an existing measurement. Changing level one can
+change the positions and normals queried at level two, so always measure
+level two again on the decoded parent.
+
+Before selecting these options, reserve a group of cameras, including
+their optical-center aliases, before ranking. Compare the new offsets
+with independent, unshrunk stereo curvature measurements from the
+reserved views on the same parent edges. Report the number with usable
+held-out evidence, signed agreement and physical error against a zero
+offset. Repeat across spatially separated regions and both levels.
+Camera subsets still share the base reconstruction. This comparison tests
+reproducibility and cannot establish a ground-truth error for every edge.
+
 ## Coverage and validation
 
 `stats()` reports counts for each subdivision level. The categories
@@ -143,6 +197,13 @@ temporary working arrays are separate. A small cache can require several
 passes over the same cameras. The selection still tests every candidate.
 Expanding the camera shortlist reduces the edge batch size to limit temporary
 storage. It leaves the camera cache budget unchanged.
+When the cameras do not fit together, CUDA saves one visibility byte per
+edge and camera in bounded batches of up to 32 MiB. It can then rank all
+baselines without repeatedly paging the same images in for each rank.
+The two-scale mode splits the total GPU camera budget in proportion to the
+storage per view at each resolution. Each scale needs space for at least
+three images and their depth maps. On the host both scales have separate
+photo and depth arrays. Budget scratch space for both when using `cache`.
 Using disk-backed scratch avoids decoding images repeatedly after eviction.
 For best reuse, submit spatially adjacent patches in sequence. A photo size
 limit can reduce memory at the expense of recoverable detail.

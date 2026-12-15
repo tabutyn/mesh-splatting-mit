@@ -162,6 +162,9 @@ def test_paged_cuda_is_independent_of_the_number_of_resident_views(tmp_path):
         with PhotoDetail.from_scene(tmp_path, depths, backend="cuda", cache=tmp_path / "scratch",
                                     camera_budget=slots*288*154*2) as field:
             ranked = field.cameras(e.mean(1), n)
+            # Shortlisting three cameras must not page every candidate in
+            # once per rank when only three full images fit.
+            assert field._device.loads == 7
             expect.append((ranked, *field(1, e, n)))
     assert not list((tmp_path / "scratch").iterdir())
     for actual, expected in zip(*expect):
@@ -254,6 +257,52 @@ def test_estimates_with_greater_scatter_receive_less_weight():
     assert reasons.tolist() == [4, 4, 3]
     assert 0 < disp[1] < disp[0] <= .10
     assert disp[2] == 0
+
+
+@pytest.mark.parametrize("relief", [.06, -.06, 0.])
+def test_curvature_profiles_recover_opposing_registration_bias(tmp_path, backend, relief):
+    depths = _scene(tmp_path, relief=relief)
+    # Shifting the left and right photos in the same image direction biases
+    # the two stereo depth estimates in opposite directions. The offset
+    # cancels within each complete profile.
+    for i in (0, 2):
+        path = tmp_path / "images" / f"{i}.png"
+        with Image.open(path) as image:
+            shifted = np.roll(np.asarray(image), 2, axis=1)
+        Image.fromarray(shifted).save(path)
+    edges, normals = _edges(50)
+    with PhotoDetail.from_scene(tmp_path, depths, backend=backend) as field:
+        old, before = field(1, edges, normals)
+    with PhotoDetail.from_scene(tmp_path, depths, backend=backend, paired_curvature=True) as field:
+        delta, supported = field(1, edges, normals)
+        stats = field.stats()["1"]["paired_curvature"]
+    np.testing.assert_array_equal(old[before], delta[before])
+    added = supported & ~before
+    assert stats["supported"] == added.sum() > 40
+    assert stats["moved"] == np.count_nonzero(delta[added])
+    if relief:
+        assert np.mean(np.abs(delta[added]-relief)) < .65*abs(relief)
+        assert np.all(delta[added]*relief > 0)
+    else:
+        assert not delta.any()
+
+
+def test_pairs_require_complete_profiles_reject_outliers_and_preserve_existing_zeros():
+    # Both camera triples are needed. No endpoint borrowing or duplication.
+    profiles = np.array([
+        [[.2, .3, .2], [-.2, -.1, -.2], [.5, .1, .5]],
+        [[.2, .3, .2], [-.2, -.1, np.nan], [np.nan, .3, .2]],
+        [[.2, .3, .2], [-.2, -.3, -.2], [np.nan]*3],
+        [[.2, .52, .2], [-.2, .12, -.2], [np.nan]*3],
+        [[0., 0., 0.], [0., 0., 0.], [.4, .5, .4]],
+    ], dtype=np.float32)
+    stats = np.zeros(4, int)
+    choice = np.broadcast_to(np.arange(4), (len(profiles), 4))
+    delta, reason = _resolve(profiles, np.ones(len(profiles)), choice,
+                             None, np.zeros(4, int), paired=stats)
+    np.testing.assert_allclose(delta, [.05, 0., 0., 0., 0.], atol=1.e-6)
+    np.testing.assert_array_equal(reason == 4, [True, False, False, False, True])
+    assert stats.tolist() == [4, 3, 1, 1]
 
 
 def test_expansion_never_recounts_a_match_or_changes_a_measured_zero():
@@ -378,3 +427,55 @@ def test_alternate_resolution_preserves_framing_and_requires_masks(tmp_path):
     Image.new("L", (360, 120)).save(alternate / "images" / "0.png")
     with pytest.raises(ValueError, match="aspect ratio"):
         PhotoDetail.from_scene(tmp_path, depths, photo_root=alternate)
+
+
+@pytest.mark.parametrize("relief", [0., .06, -.06])
+def test_second_scale_only_moves_previously_unresolved_edges(tmp_path, backend, relief):
+    depths = _scene(tmp_path, relief=relief)
+    # The smaller version of the same image lacks detail in part of the scene.
+    low = tmp_path / "small"
+    for folder in ("images", "masks"):
+        (low / folder).mkdir(parents=True)
+        for name in (tmp_path / folder).glob("*.png"):
+            with Image.open(name) as im:
+                data = np.asarray(im.resize((144, 77))).copy()
+            if folder == "images":
+                data[:35] = 127
+            Image.fromarray(data).save(low / folder / name.name)
+    e, n = _edges(60)
+    cache = tmp_path / "cache"
+    options = dict(backend=backend, cache=cache, paired_curvature=True)
+    with PhotoDetail.from_scene(tmp_path, depths, photo_root=low, **options) as a:
+        primary, seen = a(2, e, n)
+    with PhotoDetail.from_scene(tmp_path, depths, **options) as b:
+        high, known = b(2, e, n)
+    with PhotoDetail.from_scene(tmp_path, depths, photo_root=low, fallback_photo_root=tmp_path,
+                                fallback_image_size=288, **options) as combined:
+        offsets, supported = combined(2, e, n)
+        stats = combined.stats()["2"]
+        extra = stats["higher_resolution"]
+        assert extra["edges"] == (~seen).sum()
+        assert extra["supported"] == (known & ~seen).sum() > 10
+        assert seen.sum() > 5
+        assert stats["supported"] == supported.sum()
+        assert extra["moved"] == np.count_nonzero(high[~seen])
+        np.testing.assert_array_equal(seen | known, supported)
+        np.testing.assert_array_equal(offsets, np.where(seen, primary, .5*high))
+        if not relief:
+            assert not offsets.any()
+        if backend == "cuda":
+            banks = (combined._device, combined._higher._device)
+            assert sum(b.luma.nbytes+b.depth.nbytes for b in banks) <= 320 << 20
+    assert not list(cache.iterdir())
+
+
+def test_invalid_secondary_image_settings_do_not_leak_scratch(tmp_path):
+    depths = _scene(tmp_path)
+    cache = tmp_path / "scratch"
+    with pytest.raises(ValueError, match="fallback photo root"):
+        PhotoDetail.from_scene(tmp_path, depths, fallback_image_size=288)
+    with pytest.raises(ValueError, match="higher resolution"):
+        PhotoDetail.from_scene(tmp_path, depths, fallback_photo_root=tmp_path, cache=cache)
+    assert not list(cache.iterdir())
+    with pytest.raises(ValueError, match="paired_curvature"):
+        PhotoDetail.from_scene(tmp_path, depths, paired_curvature="yes")

@@ -193,6 +193,62 @@ owns caching, eviction and disposal of staged and published GPU resources.
   components by four times the corresponding image dimensions. Use a
   top-left origin. When image layouts match, both levels share `detailUv`.
 
+### Smooth level changes
+
+Pass `{morph: true}` to `client.refinements` to reconstruct a child's
+starting shape as it decodes. Each new vertex starts at the midpoint of
+its parent edge. The measured displacement moves that vertex to the
+decoded position. Existing corners and the unsplit patch boundary stay
+fixed. This works independently for each spatial patch. No motion vectors
+or additional index ranges travel over the network.
+
+Keep a [transition clock](../web/multiview-transition.mjs) per patch on
+the render thread. Keep the decoded intermediate level until the finer
+one has finished retiring. A near request may become a far request
+before decoding completes.
+
+```js
+import {MeshTransition} from "./web/multiview-transition.mjs";
+
+const clock = new MeshTransition(210); // milliseconds per level, or 0 for reduced motion
+const children = [];
+async function fetchPatch(client, id, signal) {
+  for await (const child of client.refinements(id, {signal, morph: true})) {
+    children[child.level - 1] = child;
+  }
+}
+
+function frame(requested, elapsedMs, drawBase, drawChild) {
+  const {level, amount} = clock.advance(requested, children.length, elapsedMs);
+  if (level === 0) drawBase();
+  else drawChild(children[level - 1], amount);
+  while (children.length > Math.max(requested, level)) children.pop();
+}
+```
+
+In a renderer, cancel stale fetches and release the buffers of removed
+children. Draw exactly one representation of the patch. When a child
+owns the patch, exclude its `parents` from the base page. Use the same
+transition amount to blend the previous photo chart and the new one
+in linear light. Keep the parent image if the new image is still loading.
+For a level overlay, blend the two level colors with this amount too.
+
+Bind `parentDelta` as a **normalized signed 16-bit** three-component
+attribute and `parentScale` as a three-component uniform. The attribute
+costs 18 bytes per expanded triangle. The default reader omits both.
+Apply this interpolation before the base transform in the vertex shader.
+
+```glsl
+vec3 localPosition = position + parentDelta * parentScale * (1.0 - amount);
+vec3 worldPosition = baseMin + localPosition * baseExtent;
+```
+
+At amount zero, the finer topology coincides with its immediate parent
+to within residual rounding and float precision. At one, the original
+decoded positions are unchanged. Intermediate frames are animation
+states, never new observations. The distinction between measured and
+interpolated edges is recorded by [the encoder](lod.md).
+
 ### Cancellation and budgets
 
 Pass the same `AbortSignal` to `fetch`, `readBase`, `readIndex` and any

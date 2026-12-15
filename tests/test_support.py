@@ -5,7 +5,7 @@ import pytest
 
 from meshsplat.core import Camera
 from meshsplat.fusion import _Map
-from meshsplat.support import Evidence, filter_mesh, main, measure, score, select
+from meshsplat.support import Evidence, _recover_edges, filter_mesh, main, measure, score, select
 
 
 def _camera_map(x, z=4., width=64):
@@ -193,6 +193,83 @@ def test_disconnected_sheets_require_their_own_evidence_and_dominance_is_optiona
     np.testing.assert_array_equal(keep, np.arange(len(faces)) < len(fa))
 
 
+def _extension():
+    v, f = _grid(12, 42)
+    x = v[:, 0]
+    keep = (x[f] <= 6).all(axis=1)
+    e = _evidence(x <= 6)
+    e.agreement[x > 6] = 3
+    e.spread_deg[x > 6] = 2.
+    e.pixel_size[:] = .45
+    return x, f, keep, e
+
+
+def test_edge_recovery_uses_saved_faces_and_is_invariant_to_order_and_scale():
+    x, faces, keep, e = _extension()
+    assert not score(e)[x > 6].any()
+    expected = ~keep
+    assert np.array_equal(_recover_edges(faces, keep, e), expected)
+    assert np.array_equal(_recover_edges(faces.astype(np.uint64), keep, e), expected)
+    order = np.random.default_rng(55).permutation(len(keep))
+    for factor in (1e-6, 1e6):
+        e.pitch = factor
+        e.pixel_size.fill(.45*factor)
+        added = _recover_edges(faces[order, ::-1], keep[order], e)
+        np.testing.assert_array_equal(added, expected[order])
+    assert not _recover_edges(faces, keep, e, int(expected.sum()+1)).any()
+    assert not _recover_edges(faces, np.ones_like(keep), e).any()
+    assert not _recover_edges(faces, np.zeros_like(keep), e).any()
+
+
+@pytest.mark.parametrize("field,value", [
+    ("agreement", 2), ("free_space", 3), ("spread_deg", .5), ("pixel_size", 2.),
+])
+def test_weak_or_contradicted_extensions_cannot_borrow_boundary_evidence(field, value):
+    x, faces, keep, e = _extension()
+    getattr(e, field)[x > 6] = value
+    assert not _recover_edges(faces, keep, e).any()
+
+
+def test_edge_recovery_rejects_islands_and_single_vertex_or_short_edge_attachment():
+    v, f = _grid(10, 10)
+    keep = np.arange(len(f)*2) < len(f)
+    for shared_vertices in range(4):
+        # A second sheet shares zero, one, two or three successive rim
+        # vertices. Even the last case shares only two complete edges.
+        indices = np.arange(len(v))+len(v)
+        indices[:shared_vertices] = np.arange(shared_vertices)
+        faces = np.vstack((f, indices[f]))
+        e = _evidence(np.ones(2*len(v), bool))
+        assert not _recover_edges(faces, keep, e).any()
+
+
+def test_edge_recovery_stops_at_local_free_space_and_shortens_unseen_tails():
+    x, f, keep, e = _extension()
+    e.free_space[x == 25] = 4
+    added = _recover_edges(f, keep, e)
+    assert added[(x[f] == 12).any(axis=1)].all()
+    assert not added[(x[f] > 25).any(axis=1)].any()
+    e.free_space[:] = 0
+    e.agreement[x >= 30] = 0
+    added = _recover_edges(f, keep, e)
+    assert added[(x[f] == 15).any(axis=1)].all()
+    assert not added[(x[f] >= 39).any(axis=1)].any()
+    e.agreement[x >= 30] = 2
+    assert _recover_edges(f, keep, e)[~keep].all()
+
+
+def test_nonmanifold_rims_cannot_supply_extra_attachments():
+    v, f = _grid(10, 10)
+    # One candidate shares a complete boundary with two retained sheets.
+    # None of those three-way edges can count as a manifold attachment.
+    nodes = np.arange(len(v))
+    sheets = [np.where(nodes < 10, nodes, nodes + i*len(v)) for i in range(3)]
+    faces = np.vstack([indices[f] for indices in sheets])
+    keep = np.arange(len(faces)) < 2*len(f)
+    e = _evidence(np.ones(3*len(v), bool))
+    assert not _recover_edges(faces, keep, e).any()
+
+
 def _scene(tmp_path):
     depths = tmp_path/"depths"
     depths.mkdir()
@@ -214,6 +291,29 @@ def _scene(tmp_path):
     np.savez(source, vertices=v, faces=f, colors=colors, normals=normals)
     (tmp_path/"fusion.json").write_text(json.dumps({"voxel_size": .18}))
     return source, depths
+
+
+def test_cli_recovered_mask_is_in_source_order_and_carries_original_rgb(tmp_path, monkeypatch):
+    source, depths = _scene(tmp_path)
+    v, faces = _grid(12, 42)
+    x, _, _, evidence = _extension()
+    rgb = np.random.default_rng(5).random(v.shape)
+    np.savez(source, vertices=v, faces=faces, colors=rgb)
+    monkeypatch.setattr("meshsplat.support.measure", lambda *a, **kw: evidence)
+    before = select(faces, evidence, smooth_steps=0, dominant=True)[0]
+    assert before.any() and not before[(x[faces] > 30).all(axis=1)].any()
+    out = tmp_path/"outer"
+    main([str(tmp_path), str(source), str(depths), "--out", str(out), "--dominant",
+          "--smooth-steps", "0", "--recover-edges"])
+    keep = np.load(out/"keep.npy")
+    added = np.load(out/"edge_faces.npy")
+    assert keep.all() and added.any()
+    np.testing.assert_array_equal(added, keep & ~before)
+    assert json.loads((out/"support.json").read_text())["recovered_faces"] == int(added.sum())
+    with np.load(out/"mesh.npz") as mesh:
+        np.testing.assert_array_equal(mesh["faces"], faces)
+        np.testing.assert_array_equal(mesh["vertices"], v)
+        np.testing.assert_array_equal(mesh["colors"], rgb)
 
 
 def test_output_mask_preserves_input_order_positions_normals_and_colors(tmp_path):
@@ -239,6 +339,13 @@ def test_output_mask_preserves_input_order_positions_normals_and_colors(tmp_path
     filter_mesh(tmp_path, source, depths, mask, mask_only=True)
     assert not (mask/"mesh.npz").exists()
     np.testing.assert_array_equal(np.load(mask/"keep.npy"), keep)
+    assert not (mask/"edge_faces.npy").exists()
+    edges = tmp_path/"edges"
+    main([str(tmp_path), str(source), str(depths), "--out", str(edges), "--recover-edges"])
+    edge_report = json.loads((edges/"support.json").read_text())
+    assert edge_report["recover_edges"] and edge_report["recovered_faces"] == 0
+    np.testing.assert_array_equal(np.load(edges/"keep.npy"), keep)
+    np.testing.assert_array_equal(np.load(edges/"edge_faces.npy"), np.zeros_like(keep))
 
 
 def test_partial_or_miscalibrated_inputs_fail_explicitly(tmp_path):

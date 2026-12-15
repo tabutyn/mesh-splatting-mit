@@ -360,6 +360,10 @@ def test_sparse_ranges_choose_smallest_representation(tmp_path):
     reader = Reader(base, meta)
     stats = reader.verify()
     assert stats["geometryBytes"] < 1000
+    for level in stats["levels"]:
+        assert level["edges"] == level["observedEdges"] + level["interpolatedEdges"]
+        assert level["observedEdges"] == level["movedEdges"] + level["observedUnmovedEdges"]
+        assert 0 < level["movedFraction"] <= level["observedFraction"] < .1
     for tile in iter_tiles(base, target=1024):
         current = base_patch(base, tile.face_ids)
         for level in (1, 2):

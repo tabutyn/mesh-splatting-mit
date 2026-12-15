@@ -241,6 +241,89 @@ def _validate_faces(faces, n, vertices):
         raise ValueError("Duplicate triangle in source mesh")
 
 
+def _boundary_graph(faces, keep, n):
+    """Link excluded triangles by manifold edges and count shared rim edges."""
+    # Signed keys avoid NumPy promoting mixed uint64/int64 sums to floats.
+    remaining = faces[~keep].astype(np.int64, copy=False)
+    used = np.zeros(n, bool)
+    candidate = np.zeros(n, bool)
+    candidate[remaining] = True
+
+    def edges(t):
+        t = t.astype(np.int64, copy=False)
+        other = t[:, [1, 2, 0]]
+        return (np.minimum(t, other)*n + np.maximum(t, other)).ravel()
+
+    # Search only retained faces that could touch an excluded edge. Avoid
+    # materializing all three edges of the full input mesh at once.
+    keys = edges(remaining)
+    order = np.argsort(keys)
+    unique, start, count = np.unique(keys[order], return_index=True, return_counts=True)
+    del keys
+    contacts = np.zeros(len(unique), np.uint32)
+    for lo in range(0, len(faces), 65536):
+        block = slice(lo, lo+65536)
+        t = faces[block][keep[block]]
+        used[t] = True
+        t = t[candidate[t].sum(axis=1) >= 2]
+        if len(t):
+            e = edges(t)
+            idx = np.minimum(np.searchsorted(unique, e), len(unique)-1)
+            np.add.at(contacts, idx[unique[idx] == e], 1)
+    shared = start[(count == 1) & (contacts == 1)]
+    anchors = np.bincount(order[shared]//3, minlength=len(remaining))
+    paired = start[(count == 2) & (contacts == 0)]
+    links = (order[paired]//3, order[paired+1]//3)
+    adj = csr_matrix((np.ones(len(paired), bool), links), shape=(len(remaining),)*2)
+    return remaining, adj.maximum(adj.T), anchors, used
+
+
+def _recover_edges(faces, keep, evidence, min_component=64):
+    """Identify corroborated extensions of an already accepted surface."""
+    result = np.zeros(len(faces), bool)
+    if not keep.any() or keep.all():
+        return result
+    e = evidence
+    n = len(e.agreement)
+    t, graph, anchors, used = _boundary_graph(faces, keep, n)
+    groups, owner = connected_components(graph, directed=False)
+    # Count unique interior samples per component. Neither boundary votes
+    # nor the number of triangles sharing one vertex can inflate support.
+    keys = np.unique((owner.astype(np.int64)[:, None]*n + t)[~used[t]])
+    labels, indices = np.divmod(keys, n)
+    agree = e.agreement.astype(np.float64, copy=False)
+    free = e.free_space.astype(np.float64, copy=False)
+    spread = np.sin(np.radians(e.spread_deg))
+    confirmed = ((agree >= 3) & (agree >= 3*free) & (e.spread_deg >= 1.) &
+                 (e.pixel_size <= e.pitch) & (spread >= e.pixel_size/(24*e.pitch)))
+    conflict = (free >= 2) & (free >= agree)
+    total = np.bincount(labels, minlength=groups)
+    strong = np.bincount(labels[confirmed[indices]], minlength=groups)
+    opposed = np.bincount(labels[conflict[indices]], minlength=groups)
+    contacts = np.bincount(owner, weights=anchors, minlength=groups)
+    eligible = (contacts >= 3) & (strong >= 6) & (2*strong >= total) & (10*opposed <= total)
+    if not eligible.any():
+        return result
+
+    # Do not let a large well-observed region pull in a distant weak tail
+    # or grow through a locally contradicted strip.
+    domain = eligible[owner] & (conflict[t].sum(axis=1) < 2)
+    seeds = domain & ((confirmed & ~used)[t].sum(axis=1) >= 2)
+    consistent = (agree >= 2) & (free == 0) & (e.spread_deg >= .5) & (e.pixel_size <= e.pitch)
+    local = domain & ((consistent & ~used)[t].sum(axis=1) >= 2)
+    nearby = _grow(graph, seeds | local, 8, domain)
+    # Cutting contradicted faces can disconnect an otherwise strong patch.
+    # Check the remaining attachments and support again on each fragment.
+    if nearby.any():
+        k, tag = connected_components(graph[nearby][:, nearby], directed=False)
+        contact = np.bincount(tag, weights=anchors[nearby], minlength=k)
+        direct = np.bincount(tag, weights=seeds[nearby], minlength=k)
+        size = np.bincount(tag, minlength=k)
+        nearby[nearby] = ((contact >= 3) & (direct >= 3) & (size >= min_component))[tag]
+        result[~keep] = nearby
+    return result
+
+
 def select(faces, evidence, *, min_component=64, smooth_steps=36, dominant=False,
            vertices=None):
     """Filter supported components. Supply positions to reject zero-area faces."""
@@ -321,7 +404,7 @@ def _maps(scene, depths, min_confidence, pitch):
 
 def filter_mesh(scene, source, depths, output, *, pitch=None, min_confidence=.1,
                 min_component=64, smooth_steps=36, dominant=False, mask_only=False,
-                keep_duplicate_tracks=False, progress=None):
+                keep_duplicate_tracks=False, recover_edges=False, progress=None):
     """Save the aligned keep mask, evidence and optionally a compact surface."""
     scene, source, depths, output = map(Path, (scene, source, depths, output))
     if not 0 <= min_confidence <= 1:
@@ -343,6 +426,9 @@ def filter_mesh(scene, source, depths, output, *, pitch=None, min_confidence=.1,
                                    smooth_steps=smooth_steps, dominant=dominant, vertices=vertices)
         if not keep.any():
             raise ValueError("No independently supported surface. Check calibration, scale and map overlap")
+        if recover_edges:
+            extensions = _recover_edges(faces, keep, evidence, min_component)
+            keep |= extensions
         used = np.zeros(len(vertices), bool)
         for start in range(0, len(faces), 65536):
             block = slice(start, start+65536)
@@ -353,11 +439,15 @@ def filter_mesh(scene, source, depths, output, *, pitch=None, min_confidence=.1,
                        keep_duplicate_tracks=keep_duplicate_tracks, voxel_size=pitch,
                        min_confidence=min_confidence, min_component=min_component,
                        smooth_steps=smooth_steps, dominant=dominant,
+                       recover_edges=recover_edges,
+                       recovered_faces=int(extensions.sum()) if recover_edges else 0,
                        landmark_radius=evidence.landmark_radius,
                        input_vertices=len(vertices), input_faces=len(faces),
                        retained_vertices=int(used.sum()), retained_faces=int(keep.sum()))
         output.mkdir(parents=True, exist_ok=True)
         np.save(output/"keep.npy", keep, allow_pickle=False)
+        if recover_edges:
+            np.save(output/"edge_faces.npy", extensions, allow_pickle=False)
         np.savez(output/"support.npz", **vars(evidence), score=raw, smoothed=smooth)
         if not mask_only:
             remap = np.cumsum(used, dtype=np.int32)-1
@@ -381,6 +471,8 @@ def main(argv=None):
     parser.add_argument("--min-component", type=int, default=64)
     parser.add_argument("--smooth-steps", type=int, default=36)
     parser.add_argument("--dominant", action="store_true", help="Keep only the largest supported island")
+    parser.add_argument("--recover-edges", action="store_true",
+                        help="Retain corroborated surface extensions attached along several mesh edges")
     parser.add_argument("--keep-duplicate-tracks", action="store_true",
                         help="Count coincident landmark coordinates separately when computing density")
     parser.add_argument("--mask-only", action="store_true")
@@ -394,6 +486,7 @@ def main(argv=None):
         result = filter_mesh(args.scene, args.source, args.depths, args.out, pitch=args.voxel_size,
                              min_confidence=args.min_confidence, min_component=args.min_component,
                              smooth_steps=args.smooth_steps, dominant=args.dominant,
+                             recover_edges=args.recover_edges,
                              mask_only=args.mask_only, progress=progress,
                              keep_duplicate_tracks=args.keep_duplicate_tracks)
     except (OSError, ValueError, KeyError) as error:

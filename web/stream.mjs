@@ -400,7 +400,7 @@ export function openDetail(header, source, transfer, index, read) {
     signal?.throwIfAborted();
     return bytes;
   }
-  async function* refinements(id, {level=2, signal}={}) {
+  async function* refinements(id, {level=2, signal, morph=false}={}) {
     signal?.throwIfAborted();
     const tile = tileFor(id);
     check(integer(level, 0, 2), 'Invalid requested level');
@@ -410,7 +410,7 @@ export function openDetail(header, source, transfer, index, read) {
     for (let i = 0; i < depth; i++) {
       const info = tile.levels[i];
       chunks.push(await range(info, 8*tile.baseTriangles+1024,signal));
-      const patch = await decodePatch(header,source,tile,chunks,{cache,keepParent:i+1<depth,signal});
+      const patch = await decodePatch(header,source,tile,chunks,{cache,keepParent:i+1<depth,signal,morph});
       signal?.throwIfAborted();
       yield {level:i+1, page:tile.page, ...patch};
     }

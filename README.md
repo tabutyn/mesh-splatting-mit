@@ -79,7 +79,9 @@ samples where the source photographs support them. The
 and can stop after the first refinement. The same reader also accepts a
 custom object store or in-memory transport. A [JavaScript reader](web/stream.mjs)
 in the source tree loads authenticated base segments and the same
-refinements using standard browser APIs. See the [worker example](docs/streaming.md#browser-worker).
+refinements using standard browser APIs. See the [worker example](docs/streaming.md#browser-worker)
+and [reversible geometry transitions](docs/streaming.md#smooth-level-changes)
+for moving between levels without drawing overlapping surfaces.
 To try both levels on a generated scene, follow the
 [end-to-end example](docs/lod.md#try-both-levels-without-a-dataset).
 The [camera selection example](docs/lod.md#choose-detail-from-a-perspective-camera)

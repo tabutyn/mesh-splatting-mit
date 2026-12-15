@@ -146,12 +146,30 @@ for(const item of expected.levels) {
   assert(!done);
   assert.equal(calls.length,patch.level);
   assert.equal(sha(patch.position.buffer),item.normalized);
+  assert(!('parentDelta' in patch));
   assert.equal(sha(patch.parents.buffer),item.parents);
   assert.equal(sha(patch.uv.buffer),item.uv);
   assert.equal(sha(patch.detailUv.buffer),item.detail);
   assert.equal(patch.fallbackUv ? sha(patch.fallbackUv.buffer) : null,item.fallback);
 }
 assert((await progress.next()).done);
+const beforeMorph=calls.length;
+for await(const patch of client.refinements(expected.id,{morph:true})) {
+  const bytes=await readFile(join(dir,'parent-'+patch.level+'.f32'));
+  const coarse=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+  assert.equal(sha(patch.position.buffer),expected.levels[patch.level-1].normalized);
+  assert(patch.parentDelta instanceof Int16Array);
+  assert.equal(patch.parentDelta.length,patch.position.length);
+  assert.equal(patch.parentScale.length,3);
+  const moved=index.tiles[expected.id].levels[patch.level-1].movedEdges;
+  assert.equal(patch.parentDelta.some(Boolean),moved>0);
+  for(let i=0;i<patch.position.length;i++){
+    const scale=patch.parentScale[i%3];
+    const parent=patch.position[i]+scale*patch.parentDelta[i]/32767;
+    assert(Math.abs(parent-coarse.getFloat32(4*i,true))<=scale/65534+2e-7);
+  }
+}
+assert.equal(calls.length-beforeMorph,2);
 assert.equal(await client.photo(expected.id,0),null);
 for(const level of [1,2]) {
   const atlas=await client.photo(expected.id,level);

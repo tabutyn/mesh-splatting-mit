@@ -33,29 +33,56 @@ __device__ float3 project(const Camera& cam, float3 d) {
     return make_float3(dot3(d,cam.row0), dot3(d,cam.row1), dot3(d,cam.row2));
 }
 
+__device__ bool inside(float3 h, const Image& img) {
+    return h.z>0 && h.x>3*h.z && h.y>3*h.z &&
+           h.x<(img.width-3)*h.z && h.y<(img.height-3)*h.z;
+}
+
+__device__ bool visible(float3 h, const Image& img, const Byte *luma, const float *depth) {
+    float u = h.x/h.z, v = h.y/h.z;
+    int x = int(u*img.dw/img.width), y = int(v*img.dh/img.height);
+    float z = depth[img.start+y*img.dw+x];
+    return z>0 && fabsf(z-h.z)<=.02f*h.z && luma[img.first+int(v)*img.width+int(u)];
+}
+
+// Cache one visibility byte per camera and edge before ranking. Otherwise
+// every additional slot in the shortlist would page in every image again.
+extern "C" __global__ void cache_visibility(
+    int n, const float3 *edges, const Camera *cams, const Image *layout,
+    const Byte *luma, const float *depth, int candidates, const int *indices, Byte *mask) {
+    int i = blockIdx.x*blockDim.x + threadIdx.x, k = blockIdx.y;
+    if (i >= n || k >= candidates) return;
+    int id = indices[k];
+    const Camera& c = cams[id];
+    const Image& img = layout[id];
+    float3 m = mul(add(edges[2*i],edges[2*i+1]),.5f);
+    float3 h = project(c,sub(m,c.center));
+    mask[k*n+i] = inside(h,img) && visible(h,img,luma,depth);
+}
+
 extern "C" __global__ void select_views(
     int n, const float3 *edges, const float3 *normals, const Camera *cams, const Image *layout,
     const Byte *luma, const float *depth, int candidates, const int *indices, int *chosen,
-    Byte *code, float *scores, int first_col, int end_col, int width) {
+    Byte *code, const Byte *mask, int width) {
     int i = blockIdx.x*blockDim.x + threadIdx.x;
     if (i >= n) return;
     code[i] = 0;
     float3 a = edges[2*i], b = edges[2*i+1], m = mul(add(a,b), .5f);
     float3 normal = normals[i];
-    for (int j=first_col; j<end_col; ++j) {
+    for (int j=0; j<width; ++j) {
         if (j && chosen[width*i+j-1]<0) break;
         float3 ref;
         if (j) ref = unit(sub(m,cams[chosen[width*i]].center));
-        int winner = chosen[width*i+j];
-        float top = scores[width*i+j];
+        int winner = -1;
+        float top = 0;
         for (int k=0; k<candidates; ++k) {
+            if (mask && !mask[k*n+i]) continue;
             int id = indices[k];
             const Camera& c = cams[id];
             const Image& img = layout[id];
             float3 d = sub(m,c.center);
             float3 h = project(c,d);
-            if (h.z<=0 || h.x<=3*h.z || h.y<=3*h.z ||
-                h.x>=(img.width-3)*h.z || h.y>=(img.height-3)*h.z) continue;
+            if (!mask && !inside(h,img)) continue;
             float3 dir = unit(d);
             float cosine = -dot3(dir,normal);
             if (cosine <= .24f) continue;
@@ -72,18 +99,14 @@ extern "C" __global__ void select_views(
                 distinct = dot3(dir,old)<.9985f;
             }
             if (!distinct) continue;
-            float u = h.x/h.z, v = h.y/h.z;
-            int x = int(u*img.dw/img.width), y = int(v*img.dh/img.height);
-            float z = depth[img.start+y*img.dw+x];
-            if (!(z>0 && fabsf(z-h.z)<=.02f*h.z && luma[img.first+int(v)*img.width+int(u)])) continue;
+            if (!mask && !visible(h,img,luma,depth)) continue;
             winner = id;
             top = score;
         }
         if (winner < 0) break;
         chosen[width*i+j] = winner;
-        scores[width*i+j] = top;
     }
-    if (end_col < width || chosen[width*i+2] < 0) return;
+    if (chosen[width*i+2] < 0) return;
     code[i] = 1;
     const Camera& c = cams[chosen[width*i]];
     float3 e = sub(b,a);

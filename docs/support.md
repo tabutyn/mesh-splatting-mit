@@ -30,6 +30,52 @@ the supported component with the most faces. That choice can remove legitimate
 detached objects, islands, or surfaces split by an occlusion. Review the mask
 before using it for a different type of capture.
 
+## Recovering supported boundary regions
+
+Photographs near the end of a survey may show a surface from only a narrow
+range of angles. The density and parallax checks can cut off a continuous
+part of that surface. To reconsider such cuts, run the optional second pass
+on the same fused input and depth maps.
+
+```sh
+python -m meshsplat.support data/scene runs/fused/mesh.npz runs/depths \
+  --out runs/with-edges --recover-edges
+```
+
+This pass runs after component selection. It can only restore original
+triangles connected to a retained surface. No coordinates are estimated
+or moved. It works with or without `--dominant`.
+
+1. Group excluded triangles along edges shared by exactly two excluded
+   faces and no retained faces. Count a boundary attachment only where
+   one excluded and one retained face share an edge. A single common
+   vertex cannot join components. At least three boundary edges are required.
+2. Count each distinct vertex in a component once, excluding vertices
+   already used by the retained mesh. At least half of these new vertices,
+   and at least six in total, must have three or more agreeing optical
+   centers, at least three times as many agreements as free-space votes,
+   and angular spread of at least one degree. Their smallest pixel footprint
+   must be at most one voxel pitch. The footprint must also fit within
+   24 pitches times the sine of the spread angle. This permits greater
+   depth uncertainty than the initial filter on a well-supported region.
+3. Treat a vertex as contradicted when at least two centers see free space
+   and their count equals or exceeds the agreements. Reject components
+   with more than 10% contradicted new vertices. Exclude individual faces
+   with two or more contradicted corners.
+4. A strong face has at least two new corners that pass step 2. A weaker
+   local check accepts two new corners with at least two agreeing centers
+   each, no free-space votes, at least half a degree of angular spread and
+   pixel footprints within one pitch. Keep only faces within eight
+   face-to-face steps of either type, without traversing excluded faces
+   from step 3. Recheck each surviving fragment for at least three rim
+   edges, three strong faces and `--min-component` faces in total.
+
+The depth maps supply all camera votes. This stage does not compare
+image intensities again. A connected, consistently misestimated background
+can still pass. Check the recovered faces in several views, especially near
+sky, vegetation and occlusion boundaries. Also compare against views or
+surveys where the initial filter correctly suppressed distant clutter.
+
 ## Outputs
 
 The output directory must be empty. Each run writes these files.
@@ -37,6 +83,7 @@ The output directory must be empty. Each run writes these files.
 | File | Contents |
 | --- | --- |
 | `keep.npy` | Boolean mask aligned with the input faces. |
+| `edge_faces.npy` | Boolean subset of `keep.npy` restored by `--recover-edges`, written only with that option. |
 | `support.npz` | Evidence aligned with the original vertices, plus the scene scales. |
 | `support.json` | Input and output counts, voxel size, parameters and camera count. |
 | `mesh.npz` | Compact indexed mesh, omitted with `--mask-only`. |
@@ -44,6 +91,9 @@ The output directory must be empty. Each run writes these files.
 The report lists the original track count in `input_landmarks`, the number of
 distinct positions in `unique_landmarks`, and the number used by the filter in
 `landmarks`. The `keep_duplicate_tracks` field records the selected mode.
+`recover_edges` records whether the optional pass ran. `recovered_faces`
+counts the restored triangles. The original `score` and `smoothed` fields
+continue to describe the initial selection.
 
 To apply the mask to another per-face attribute, index the original array
 with `np.load('runs/selected/keep.npy')`. The compact mesh renumbers the retained

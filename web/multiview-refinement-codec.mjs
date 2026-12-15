@@ -155,7 +155,7 @@ function checkChildren(parent,children,a,b,c,indices,first,last){
 // Number undirected edges in face-major AB, BC, CA order. Only a pair of
 // incident faces may split an edge. Boundary and nonmanifold edges are kept
 // intact so either side of a tile boundary can change resolution on its own.
-export function refinePatch(mesh,residuals,step,triangleCount){
+export function refinePatch(mesh,residuals,step,triangleCount,motion){
   const {corners,xyz,bary,charts}=mesh,size=corners.length,vertexCount=xyz.length/3;
   check(Number.isFinite(step)&&step>=0,'invalid displacement scale');
   check(triangleCount===size/3+2*residuals.length&&triangleCount<=size/3*4,'invalid child count');
@@ -181,6 +181,13 @@ export function refinePatch(mesh,residuals,step,triangleCount){
   }
   const positions=new Float64Array(xyz.length+residuals.length*3);
   positions.set(xyz);
+  // Store only this split's residuals. An L2 vertex inherited from L1 must
+  // stay on L1 even when the worker had to reconstruct both levels at once.
+  if(motion){
+    motion.start=xyz.length;
+    motion.delta=new Float32Array(residuals.length*3);
+    motion.peak=0;
+  }
   const mid=new Int32Array(byPair.size);mid.fill(-1);
   let splits=0;
   for(let edge=0;edge<byPair.size;edge++){
@@ -203,6 +210,10 @@ export function refinePatch(mesh,residuals,step,triangleCount){
     for(let axis=0;axis<3;axis++){
       const delta=code?displacement*(normal[j+axis]/length):0;
       positions[index*3+axis]=(xyz[a+axis]+xyz[b+axis])*.5+delta;
+      if(motion){
+        motion.delta[index*3+axis-motion.start]=-delta;
+        motion.peak=Math.max(motion.peak,Math.abs(delta));
+      }
     }
   }
   check(splits===residuals.length,'unused residuals');
@@ -300,11 +311,12 @@ function checkBounds(xyz,bounds,final){
   }
 }
 
-export async function decodePatch(header,source,tile,chunks,{cache,keepParent=false,onInflate,signal}={}){
+export async function decodePatch(header,source,tile,chunks,{cache,keepParent=false,onInflate,signal,morph=false}={}){
   check(chunks.length===1||chunks.length===2,'expected one or two levels');
   const page=header.pages[tile.page];
   const key=tile.id+':'+tile.levels[0].sha256;
   const parent=chunks.length===2?cache?.take(key):null;
+  const motion=morph?{}:null;
   let mesh=parent?.mesh,parents=parent?.parents;
   for(let index=parent?1:0;index<chunks.length;index++){
     const compressed=chunks[index];
@@ -317,25 +329,30 @@ export async function decodePatch(header,source,tile,chunks,{cache,keepParent=fa
       parents=faces;
       mesh=basePatch(header,source,tile.page,faces);
     }
-    mesh=refinePatch(mesh,residuals,level.step,level.triangles);
+    mesh=refinePatch(mesh,residuals,level.step,level.triangles,index+1===chunks.length?motion:null);
     checkBounds(mesh.xyz,tile.bounds,index+1===tile.levels.length);
   }
   if(keepParent&&chunks.length===1)cache?.save(key,mesh,parents);
   // Use the MVM1 group transform without quantizing the new detail to the
   // original site's 16-bit grid. Parent vertices are still on that exact grid.
   const position=new Float32Array(mesh.corners.length*3);
+  const parentDelta=morph?new Int16Array(position.length):null;
+  const parentScale=morph?Float32Array.from(header.extent,v=>motion.peak/(v||1)):null;
   for(let i=0;i<mesh.corners.length;i++){
     const offset=mesh.corners[i]*3;
     for(let axis=0;axis<3;axis++){
       position[i*3+axis]=(mesh.xyz[offset+axis]-header.min[axis])/(header.extent[axis]||1);
       check(Number.isFinite(position[i*3+axis]),'nonfinite render position');
+      if(motion?.peak&&offset>=motion.start){
+        parentDelta[i*3+axis]=Math.round(32767*motion.delta[offset+axis-motion.start]/motion.peak);
+      }
     }
   }
   const texture=tile.levels[chunks.length-1].texture;
   const fallback=chunks.length===2?tile.levels[0].texture:null;
   const sameLayout=texture&&fallback&&texture.width===fallback.width&&texture.height===fallback.height&&
     texture.resolution===fallback.resolution;
-  return {parents,position,uv:chartUv(mesh,page,parents),
+  return {parents,position,...(morph?{parentDelta,parentScale}:{}),uv:chartUv(mesh,page,parents),
     detailUv:texture?chartUv(mesh,texture):null,
     fallbackUv:fallback&&!sameLayout?chartUv(mesh,fallback):null};
 }

@@ -191,13 +191,17 @@ def _load_bank(scene, depths, backend, cache, max_image_size, min_confidence, ph
 class _DeviceBank:
     """LRU slots limit device storage without changing the set of views tested."""
 
+    @staticmethod
+    def slot_shape(bank):
+        return (int(np.prod(bank.layout[:, 1:3], axis=1).max()),
+                int(np.prod(bank.layout[:, 4:6], axis=1).max()))
+
     def __init__(self, bank, budget):
         from .cuda import cupy
         cp = cupy()
         self.bank = bank
         self.layout = bank.layout.copy()
-        self.luma_size = int(np.prod(self.layout[:, 1:3], axis=1).max())
-        self.depth_size = int(np.prod(self.layout[:, 4:6], axis=1).max())
+        self.luma_size, self.depth_size = self.slot_shape(bank)
         size = self.luma_size + 4*self.depth_size
         self.capacity = min(len(self.layout), budget // size)
         if self.capacity < min(3, len(self.layout)):
@@ -429,13 +433,49 @@ def _combine(result, length):
     return np.where(move, gain*delta*length, 0.), reason
 
 
-def _resolve(matches, length, choice, extend, extra, weight=1.):
+def _paired_curvature(matches, length, stats):
+    """Estimate curvature before pooling views to cancel per-baseline offsets.
+
+    In one baseline a registration offset and a linear depth trend cancel
+    exactly in the second difference. Never splice together partial triples.
+    """
+    curvature = matches[:, :, 1] - .5*(matches[:, :, 0] + matches[:, :, 2])
+    complete = np.isfinite(curvature).sum(axis=1)
+    rows = np.flatnonzero(complete >= 2)
+    stats[:2] += (len(length), len(rows))
+    if not len(rows):
+        return rows, np.empty(0)
+    values = curvature[rows]
+    ordered = np.sort(values, axis=1)
+    count = complete[rows]
+    index = np.arange(len(rows))
+    middle = .5*(ordered[index, count//2] + ordered[index, (count-1)//2])
+    inliers = np.abs(values-middle[:, None]) <= .06
+    k = inliers.sum(axis=1)
+    mean = np.where(inliers, values, 0.).sum(axis=1)/np.maximum(k, 1)
+    valid = (k >= 2) & (2*k > count) & (np.abs(mean) <= .22)
+    # A majority of full profiles must agree, even on a measured zero.
+    # The estimates share a reference camera. Apply a conservative gain
+    # rather than treating a tight cluster as independent absolute depths.
+    residual = np.where(inliers, values-mean[:, None], 0.)
+    sigma = np.sqrt(_dot(residual, residual)/np.maximum(k*(k-1), 1))
+    move = np.abs(mean) >= np.maximum(.035, 2*sigma)
+    ids = rows[valid]
+    offsets = .5*np.where(move, mean, 0.)[valid]*length[ids]
+    stats[2:] += (len(ids), np.count_nonzero(offsets))
+    return ids, offsets
+
+
+def _resolve(matches, length, choice, extend, extra, weight=1., paired=None):
     """Try unused ranked baselines once, preserving every supported estimate."""
     offsets, reason = _combine(matches, length)
     first = matches.shape[1] + 1  # include the primary camera
-    if first == choice.shape[1]:
-        return offsets, reason
-    rows = np.flatnonzero((reason != 4) & (choice[:, first] >= 0))
+    # Preserve both the strict pass and the expanded pass, including their
+    # measured zeros. Use at most one paired vote per selected baseline.
+    unresolved = reason != 4
+    rows = (np.flatnonzero(unresolved & (choice[:, first] >= 0))
+            if first < choice.shape[1] else np.empty(0, int))
+    profiles = matches
     if len(rows):
         # Each observation has one slot. In particular, a weak original
         # match never gets two votes by being used in both passes.
@@ -445,10 +485,20 @@ def _resolve(matches, length, choice, extend, extra, weight=1.):
         offsets[rows] *= weight
         extra += (len(rows), np.count_nonzero(choice[rows, first:] >= 0),
                   np.count_nonzero(reason[rows] == 4), np.count_nonzero(offsets[rows]))
+        if paired is not None:
+            profiles = np.full((len(matches), choice.shape[1]-1, 3), np.nan, matches.dtype)
+            profiles[:, :first-1] = matches
+            profiles[rows, first-1:] = tail
+    if paired is not None:
+        pending = np.flatnonzero(reason != 4)
+        selected, delta = _paired_curvature(profiles[pending], length[pending], paired)
+        accepted = pending[selected]
+        offsets[accepted] = delta
+        reason[accepted] = 4
     return offsets, reason
 
 
-def _cpu(bank, endpoints, normals, length, indices, width, primary, extra, weight):
+def _cpu(bank, endpoints, normals, length, indices, width, primary, extra, weight, paired):
     middle = endpoints.mean(axis=1)
     choice = _choose(bank, middle, normals, indices, width)
     displacement = np.zeros(len(length), np.float32)
@@ -470,7 +520,7 @@ def _cpu(bank, endpoints, normals, length, indices, width, primary, extra, weigh
             return _measure(bank, partners, endpoints[idx], normals[idx], length[idx])
 
         displacement[keep], reason[keep] = _resolve(
-            matches, length[keep], choice[keep], extend, extra, weight)
+            matches, length[keep], choice[keep], extend, extra, weight, paired)
     return displacement, reason
 
 
@@ -488,22 +538,25 @@ class PhotoDetail:
     """
 
     def __init__(self, bank, scale, offset, backend, camera_budget, max_views,
-                 fallback_views=None, fallback_weight=1.):
+                 fallback_views=None, fallback_weight=1., paired_curvature=False):
         self._bank = bank
         self.names = bank.names
         self.max_views = max_views
         self.fallback_views = fallback_views
         self.fallback_weight = fallback_weight
+        self.paired_curvature = paired_curvature
         self.scale = scale
         self.offset = offset
         self.backend = backend
         self._counts = {}
+        self._higher = None
         self._device = _DeviceBank(bank, camera_budget) if backend == "cuda" else None
 
     @classmethod
     def from_scene(cls, scene, depths, *, scale=1., offset=(0., 0., 0.), backend="cpu",
                    cache=None, max_image_size=None, min_confidence=.10, camera_budget=320 << 20,
-                   max_views=7, photo_root=None, fallback_views=None, fallback_weight=1.):
+                   max_views=7, photo_root=None, fallback_views=None, fallback_weight=1.,
+                   paired_curvature=False, fallback_photo_root=None, fallback_image_size=None):
         """Load calibrated photos and named camera-Z maps in a bounded working set.
 
         endpoints = training_coordinates * scale + offset. An optional cache
@@ -512,6 +565,10 @@ class PhotoDetail:
         Optional fallback_views is a larger total camera count for an edge
         whose first max_views cameras do not yield a supported measurement.
         fallback_weight scales only newly recovered displacements.
+        paired_curvature attempts a separate consensus on complete
+        per-baseline second differences for still unresolved edges.
+        fallback_photo_root provides higher-resolution versions of the same
+        views. Only unresolved edges enter this independent second search.
         """
         scale, offset = float(scale), np.asarray(offset, dtype=float)
         if backend not in ("cpu", "cuda"):
@@ -532,16 +589,41 @@ class PhotoDetail:
             raise ValueError("Expected fallback_weight in (0, 1]")
         if fallback_views is None and fallback_weight != 1:
             raise ValueError("A nondefault fallback_weight requires fallback_views")
+        if not isinstance(paired_curvature, bool):
+            raise ValueError("Expected a boolean paired_curvature")
+        if fallback_image_size is not None and (fallback_photo_root is None or
+                not isinstance(fallback_image_size, int) or fallback_image_size < 2):
+            raise ValueError("A fallback image size >= 2 requires a fallback photo root")
         if not isinstance(camera_budget, int) or camera_budget <= 0:
             raise ValueError("Expected a positive camera budget in bytes")
         photos = Path(photo_root) if photo_root is not None else None
         bank = _load_bank(Path(scene), Path(depths), backend, cache, max_image_size,
                           min_confidence, photos)
+        higher = None
         try:
-            return cls(bank, scale, offset, backend, camera_budget, max_views,
-                       fallback_views, float(fallback_weight))
+            if fallback_photo_root is not None:
+                higher = _load_bank(Path(scene), Path(depths), backend, cache, fallback_image_size,
+                                    min_confidence, Path(fallback_photo_root))
+                if (higher.names != bank.names or
+                        np.any(higher.layout[:, 1:3] <= bank.layout[:, 1:3])):
+                    raise ValueError("Fallback photos must have higher resolution for every camera")
+                # Share the requested camera budget. Both banks can keep
+                # their own cached frames across consecutive spatial tiles.
+                w, z = _DeviceBank.slot_shape(bank)
+                h, d = _DeviceBank.slot_shape(higher)
+                primary_bytes = camera_budget * (w+4*z) // (w+h+4*(z+d))
+            else:
+                primary_bytes = camera_budget
+            args = (max_views, fallback_views, float(fallback_weight), paired_curvature)
+            field = cls(bank, scale, offset, backend, primary_bytes, *args)
+            if higher is not None:
+                field._higher = PhotoDetail(higher, scale, offset, backend,
+                                            camera_budget-primary_bytes, *args)
+            return field
         except BaseException:
             bank.close()
+            if higher is not None:
+                higher.close()
             raise
 
     def __enter__(self):
@@ -551,6 +633,8 @@ class PhotoDetail:
         self.close()
 
     def close(self):
+        if self._higher is not None:
+            self._higher.close()
         if self._bank is not None:
             self._bank.close()
             self._bank = self._device = None
@@ -569,6 +653,16 @@ class PhotoDetail:
                 report[str(level)]["fallback"] = dict(
                     edges=int(row[7]), additional_baselines=int(row[8]),
                     supported=int(row[9]), moved=int(row[10]))
+            if self.paired_curvature:
+                report[str(level)]["paired_curvature"] = dict(
+                    edges=int(row[11]), two_complete=int(row[12]),
+                    supported=int(row[13]), moved=int(row[14]))
+            if self._higher is not None:
+                high = self._higher._counts.get(level)
+                report[str(level)]["higher_resolution"] = dict(
+                    edges=int(high[:5].sum()) if high is not None else 0,
+                    supported=int(high[4]) if high is not None else 0,
+                    moved=int(high[5]) if high is not None else 0)
         return report
 
     def cameras(self, points, normals):
@@ -617,6 +711,7 @@ class PhotoDetail:
             raise ValueError("Expected finite endpoints [N,2,3] and normals [N,3]")
         if ids is not None and np.shape(ids) != (len(edges), 2):
             raise ValueError("Expected [N,2] endpoint indices")
+        world_edges, world_normals = edges, normals
         # Canonical order removes orientation-dependent rounding on shared edges.
         edges = np.ascontiguousarray((edges-self.offset)/self.scale, dtype=np.float32)
         delta = edges[:, 1]-edges[:, 0]
@@ -631,6 +726,7 @@ class PhotoDetail:
         capacity = min(self.fallback_views or self.max_views, len(self.names))
         size = max(1, min(65536, 65536*7//capacity))
         extra = np.zeros(4, dtype=np.int64)
+        paired = np.zeros(4, dtype=np.int64) if self.paired_curvature else None
         for start in range(0, len(edges), size):
             batch = slice(start, start+size)
             segment = edges[batch]
@@ -641,13 +737,24 @@ class PhotoDetail:
             width = min(capacity, len(views))
             primary = min(self.max_views, width)
             off, reason[batch] = match(self._bank, segment, normals[batch], lengths[batch],
-                                       views, width, primary, extra, self.fallback_weight)
+                                       views, width, primary, extra, self.fallback_weight, paired)
             offsets[batch] = off.astype(float)*self.scale
-        counts = self._counts.setdefault(int(level), np.zeros(11, dtype=float))
+        if self._higher is not None:
+            # A second scale has the same camera centers. Do not pool the
+            # two sets of matches or count a single baseline twice.
+            pending = np.flatnonzero(reason != 4)
+            if len(pending):
+                found, valid = self._higher(level, world_edges[pending], world_normals[pending])
+                accepted = pending[valid]
+                offsets[accepted] = .5*found[valid]
+                reason[accepted] = 4
+        counts = self._counts.setdefault(int(level), np.zeros(15, dtype=float))
         counts[:5] += np.bincount(reason, minlength=5)
         counts[5] += np.count_nonzero(offsets)
         counts[6] += np.abs(offsets).sum()
-        counts[7:] += extra
+        counts[7:11] += extra
+        if paired is not None:
+            counts[11:] += paired
         return offsets, reason == 4
 
     def _select_cuda(self, e, nn, indices, width):
@@ -655,21 +762,36 @@ class PhotoDetail:
         from .cuda import cupy
         cp = cupy()
         n = len(nn)
+        e = e.reshape(n, 2, 3)
         chosen = cp.full((n, width), -1, dtype=cp.int32)
-        top = cp.zeros((n, width), dtype=cp.float32)
         code = cp.zeros(n, dtype=cp.uint8)
-        slots = self._device.capacity
-        columns = [(0, width)] if len(indices) <= slots else [(i, i+1) for i in range(width)]
-        for first, end in columns:
-            for start in range(0, len(indices), slots):
-                candidates = indices[start:start+slots]
-                views = self._device.stage(candidates)
-                _module().get_function("select_views")(((n+127)//128,), (128,), (
-                    np.int32(n), e, nn, *views, np.int32(len(candidates)), cp.asarray(candidates),
-                    chosen, code, top, np.int32(first), np.int32(end), np.int32(width)))
+        slots = min(self._device.capacity, 65535)
+        # When the cameras cannot coexist on the GPU, stage the images once
+        # and retain just their visibility. Cap this workspace at 32 MiB.
+        batch = n if len(indices) <= slots else max(1, (32 << 20)//len(indices))
+        ids = cp.asarray(indices)
+        for lo in range(0, n, batch):
+            rows = slice(lo, min(n, lo+batch))
+            count = rows.stop-lo
+            blocks = (count+127)//128
+            if len(indices) <= slots:
+                views = self._device.stage(indices)
+                visibility = np.uint64(0)
+            else:
+                visibility = cp.empty((len(indices), count), cp.uint8)
+                for start in range(0, len(indices), slots):
+                    candidates = indices[start:start+slots]
+                    views = self._device.stage(candidates)
+                    _module().get_function("cache_visibility")((blocks, len(candidates)), (128,), (
+                        np.int32(count), e[rows], *views, np.int32(len(candidates)),
+                        ids[start:], visibility[start:]))
+            _module().get_function("select_views")((blocks,), (128,), (
+                np.int32(count), e[rows], nn[rows], *views, np.int32(len(indices)), ids,
+                chosen[rows], code[rows], visibility, np.int32(width)))
+            del visibility
         return chosen, code
 
-    def _cuda(self, bank, edges, normals, lengths, indices, width, primary, extra, weight):
+    def _cuda(self, bank, edges, normals, lengths, indices, width, primary, extra, weight, paired):
         from .cuda import cupy
         cp = cupy()
         n = len(edges)
@@ -694,7 +816,7 @@ class PhotoDetail:
 
         offsets = np.zeros(n, dtype=np.float32)
         offsets[good], reason[good] = _resolve(
-            matches, lengths[good], host_ids[good], extend, extra, weight)
+            matches, lengths[good], host_ids[good], extend, extra, weight, paired)
         return offsets, reason
 
     def _measure_cuda(self, e, nn, chosen, code, observed, host_ids, good, first, last):

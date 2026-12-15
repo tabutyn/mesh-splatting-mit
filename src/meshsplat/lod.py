@@ -694,13 +694,16 @@ def summarize(manifest):
         triangles = sum((t["levels"][min(depth, len(t["levels"])) - 1]["triangles"]
                          if t["levels"] else t["baseTriangles"]) for t in manifest["tiles"])
         size = sum(r["bytes"] for r in records)
+        edges = sum(r["edges"] for r in records)
+        observed = sum(r.get("observedEdges", 0) for r in records)
+        moved = sum(r.get("movedEdges", 0) for r in records)
         result.append(dict(level=depth, tiles=len(records), triangles=triangles,
                            multiplier=triangles / manifest["baseTriangles"], bytes=size,
                            linearParents=sum(r["movedEdges"] == 0 for r in records),
                            rawBytes=sum(r["rawBytes"] for r in records),
-                           edges=sum(r["edges"] for r in records),
-                           observedEdges=sum(r.get("observedEdges", 0) for r in records),
-                           movedEdges=sum(r.get("movedEdges", 0) for r in records),
+                           edges=edges, observedEdges=observed, movedEdges=moved,
+                           interpolatedEdges=edges-observed, observedUnmovedEdges=observed-moved,
+                           observedFraction=observed/max(edges, 1), movedFraction=moved/max(edges, 1),
                            guardedEdges=sum(r.get("guardedEdges", 0) for r in records)))
     return dict(baseTriangles=manifest["baseTriangles"], tiles=len(manifest["tiles"]),
                 geometryBytes=sum(x["bytes"] for x in result), levels=result)
@@ -736,6 +739,12 @@ def main(argv=None):
                        help="Try this larger total camera count only for unsupported edges")
     build.add_argument("--fallback-weight", type=float, default=1.,
                        help="Scale newly recovered offsets by a factor in (0, 1]")
+    build.add_argument("--paired-curvature", action="store_true",
+                       help="Test complete per-baseline curvature profiles on unresolved edges")
+    build.add_argument("--fallback-photo-root", type=Path,
+                       help="Retry unresolved edges with higher-resolution calibrated photos")
+    build.add_argument("--fallback-image-size", type=int,
+                       help="Maximum long side of the fallback photos in pixels")
     build.add_argument("--bundle-bytes", type=int, default=96_000_000)
     verify.add_argument("manifest", type=Path)
     args = parser.parse_args(argv)
@@ -763,6 +772,9 @@ def main(argv=None):
                                         max_image_size=args.max_image_size, max_views=args.max_views,
                                         fallback_views=args.fallback_views,
                                         fallback_weight=args.fallback_weight,
+                                        paired_curvature=args.paired_curvature,
+                                        fallback_photo_root=args.fallback_photo_root,
+                                        fallback_image_size=args.fallback_image_size,
                                         camera_budget=args.camera_mib << 20) as provider:
                 manifest = encode(base, args.out, provider, target=args.target,
                                   bundle_limit=args.bundle_bytes, precision=args.precision,

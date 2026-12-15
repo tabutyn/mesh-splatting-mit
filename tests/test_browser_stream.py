@@ -116,6 +116,12 @@ def test_portable_decoder(tmp_path, predict):
     indexed = digest(q.tobytes()+f.astype("<u4").tobytes())
     levels = []
     for level, patch in reader.refinements(tile["id"]):
+        parent = reader.decode(tile["id"], level=level-1)
+        split = Split(parent)
+        linear = split.reconstruct(np.zeros(len(split.ids), np.int8), 0.)
+        np.testing.assert_array_equal(linear.faces, patch.faces)
+        coarse = (linear.vertices[linear.faces]-info["min"])/info["extent"]
+        (root/f"parent-{level}.f32").write_bytes(coarse.astype("<f4").tobytes())
         positions = (patch.vertices[patch.faces]-info["min"])/info["extent"]
         parents = patch.face_ids-reader.base.starts[tile["page"]]
         texture = tile["levels"][level-1]["texture"]

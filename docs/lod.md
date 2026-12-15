@@ -39,6 +39,25 @@ files. This is useful when the collection of images and depth maps is larger
 than available RAM. Geometry is processed one patch at a time after the
 base mesh loads.
 
+To test additional measured relief, first keep the standard photo scale
+and enable the [paired curvature pass](detail.md#comparing-curvature-within-each-camera-pair).
+If a second, higher-resolution set of the same calibrated images and masks
+is available, a separate search can try the remaining unresolved edges.
+
+```sh
+python -m meshsplat.lod encode scene.mvm data/scene runs/depths \
+    --out runs/detail-extra --backend cuda --cache runs/scratch \
+    --max-views 7 --fallback-views 13 --fallback-weight 0.5 \
+    --paired-curvature --fallback-photo-root data/originals \
+    --fallback-image-size 2560 --scale 1 --offset 0 0 0
+python -m meshsplat.lod verify scene.mvm runs/detail-extra/manifest.json
+```
+
+Omit both fallback photo options when only one scale is available.
+The two scales draw from the same GPU camera budget. Processing time
+and disk space can increase substantially. Compare held-out measurements
+before using these options for a new capture.
+
 The encoder reports which edges have calibrated support, how many actually
 moved, and how many corrections were suppressed to prevent inverted faces.
 It gives the cumulative triangle count and incremental compressed bytes for
@@ -46,6 +65,14 @@ each level. These byte counts exclude the original base, JSON manifest and
 any separate photo bundles. Compare both geometric error and support rates
 alongside file size. A low count of measured offsets can produce a very small
 file even when many more triangles are displayed.
+
+In the level summaries, `interpolatedEdges` have no measured correction.
+`observedUnmovedEdges` include measured zeros, corrections rounded to zero
+and corrections suppressed by the triangle guard. `observedFraction` and
+`movedFraction` divide the corresponding counts by all split edges in
+emitted records at that level. The provider statistics also include
+queries on patches ultimately omitted from the stream. These summaries
+do not change the MVD1 bytes or the browser decoder.
 
 ### Try both levels without a dataset
 
