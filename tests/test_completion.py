@@ -1,10 +1,12 @@
+import hashlib
 import json
 import numpy as np
 import pytest
 from PIL import Image
 
-from meshsplat.completion import (_correlate, complete, find_gaps, project_depth, recover,
-                                  select_pairs, solve, triangulate)
+from meshsplat.bake import mesh_fingerprint
+from meshsplat.completion import (_correlate, _vertex_flags, complete, find_gaps, project_depth,
+                                  recover, select_pairs, solve, triangulate)
 from meshsplat.core import Camera, Mesh, View
 from meshsplat.fusion import _backproject
 
@@ -96,7 +98,35 @@ def test_shared_pixel_rays_are_watertight_across_unit_scales():
         assert np.all(z[271:293, 521:551] > 0)
 
 
-def test_colmap_round_trip_and_preserve_input(tmp_path):
+def test_compact_roles_and_shared_anchor_ignore_rejected_components():
+    view = views()[0]
+    depth = np.full((64, 64), 2.)
+    recovered = np.zeros_like(depth, bool)
+    recovered[26:38, 26:32] = True
+    recovered[26:38, 33:39] = True
+    verified = np.zeros_like(recovered)
+    verified[28:35, 28:31] = True
+    verified[28:35, 34:37] = True
+    patch = triangulate(view, depth, recovered, verified)
+    flags = _vertex_flags(patch)
+    x, y = patch["pixels"].T
+    assert set(flags) == {2, 4, 8, 18}
+    np.testing.assert_array_equal(flags == 4, verified[y, x])
+    np.testing.assert_array_equal(flags == 8, recovered[y, x] & ~verified[y, x])
+    np.testing.assert_array_equal((flags & 2) != 0, ~recovered[y, x])
+    assert np.all(x[flags == 18] == 32)
+    assert (flags[(x == 32) & (y == 30)] == 18).sum() == 1
+    np.testing.assert_array_equal(np.unique(patch["faces"]), np.arange(len(flags)))
+
+    # Removing evidence on one side of the rim removes the shared qualifier.
+    verified[:, 33:] = False
+    patch = triangulate(view, depth, recovered, verified)
+    assert not patch["shared_anchors"].any()
+    assert patch["pixels"][:, 0].max() == 32
+    assert set(_vertex_flags(patch)) == {2, 4, 8}
+
+
+def _scene(tmp_path):
     _, mesh = plane()
     images = views()
     (tmp_path/"cameras.txt").write_text("1 PINHOLE 64 64 64 64 32 32\n")
@@ -108,12 +138,92 @@ def test_colmap_round_trip_and_preserve_input(tmp_path):
     (tmp_path/"images.txt").write_text("".join(lines))
     src = tmp_path/"mesh.npz"
     np.savez(src, vertices=mesh.vertices, faces=mesh.faces, colors=np.ones_like(mesh.vertices))
+    return mesh, images, src
+
+
+def test_colmap_round_trip_and_preserve_input(tmp_path):
+    mesh, images, src = _scene(tmp_path)
     out = tmp_path/"run"
     report = complete(tmp_path, src, out, references=[images[0].name])
+    info = report["provenance"]
+    assert info["flags"] == dict(input=1, anchor=2, stereo_confirmed=4, inferred=8, shared_anchor=16)
+    assert info["version"] == 1 and info["file"] == "vertex_provenance.npy"
+    flags = np.load(out/info["file"], allow_pickle=False)
+    assert flags.dtype == np.uint8 and info["dtype"] == "uint8"
+    assert info["flags_sha256"] == hashlib.sha256(flags.tobytes()).hexdigest()
+    assert info["counts"] == {name: int(np.count_nonzero(flags & bit))
+                              for name, bit in info["flags"].items()}
+    assert (flags[:len(mesh.vertices)] == 1).all()
+    assert info["counts"]["input"] == report["input_vertices"] == len(mesh.vertices)
     with np.load(out/"mesh.npz") as data:
+        assert set(data.files) == {"vertices", "faces", "colors"}
+        assert flags.shape == (len(data["vertices"]),) == (report["output_vertices"],)
+        assert info["mesh_sha256"] == mesh_fingerprint(data["vertices"], data["faces"])
         assert len(data["faces"]) == report["output_faces"] > len(mesh.faces)
         np.testing.assert_array_equal(mesh.faces, data["faces"][:len(mesh.faces)])
         np.testing.assert_array_equal(mesh.vertices, data["vertices"][:len(mesh.vertices)])
-    assert json.loads((out/"completion.json").read_text())["increments"][0]["added_faces"] > 0
+    assert json.loads((out/"completion.json").read_text()) == json.loads(json.dumps(report))
+    step = report["increments"][0]
+    assert step["added_faces"] > 0 and step["start_face"] == len(mesh.faces)
+    assert step["start_vertex"] == len(mesh.vertices)
+    added = flags[step["start_vertex"]:]
+    assert len(added) == step["added_vertices"]
+    assert set(added) <= {2, 4, 8, 18}
+    assert step["observed"] == (added == 4).sum() > 0
+    assert step["interpolated"] == (added == 8).sum()
+    assert step["anchors"] == np.count_nonzero(added & 2) > 0
+    assert step["shared_anchors"] == (added == 18).sum()
     with pytest.raises(FileExistsError):
         complete(tmp_path, src, out)
+
+
+def test_no_patch_has_input_only_provenance(tmp_path):
+    mesh, images, src = _scene(tmp_path)
+    for image in images[1:]:
+        Image.new("RGB", (64, 64), "gray").save(tmp_path/"images"/image.name)
+    out = tmp_path/"run"
+    report = complete(tmp_path, src, out, references=[images[0].name])
+    step, = report["increments"]
+    assert step["added_vertices"] == step["added_faces"] == 0
+    assert step["start_vertex"] == report["output_vertices"] == len(mesh.vertices)
+    assert report["provenance"]["counts"] == dict(input=len(mesh.vertices), anchor=0,
+                                                  stereo_confirmed=0, inferred=0, shared_anchor=0)
+    np.testing.assert_array_equal(np.load(out/"vertex_provenance.npy"), np.ones(len(mesh.vertices)))
+
+
+def test_increment_ranges_follow_vertex_and_face_order_across_rejections(tmp_path, monkeypatch):
+    mesh, images, src = _scene(tmp_path)
+    patches = []
+    for i in (0, 2):
+        gap = np.zeros((64, 64), bool)
+        gap[26:38, 26:31+i] = True
+        stereo = gap.copy()
+        stereo[28:30+i] = False
+        patches.append(triangulate(images[i], np.full(gap.shape, 2.), gap, stereo))
+    attempts = iter([patches[0], None, patches[1]])
+
+    def attempt(view, *args, **kwargs):
+        patch = next(attempts)
+        return patch, dict(reference=view.name, added_faces=0 if patch is None else len(patch["faces"]))
+
+    scores = [(3-i, image.name) for i, image in enumerate(images[:3])]
+    monkeypatch.setattr("meshsplat.completion.rank_views", lambda *args: scores)
+    monkeypatch.setattr("meshsplat.completion.recover", attempt)
+    out = tmp_path/"run"
+    report = complete(tmp_path, src, out, limit=2)
+    first, rejected, last = report["increments"]
+    assert rejected["added_vertices"] == rejected["added_faces"] == 0
+    assert rejected["start_vertex"] == last["start_vertex"]
+    assert rejected["start_face"] == last["start_face"]
+    roles = np.load(out/"vertex_provenance.npy")
+    v, f = len(mesh.vertices), len(mesh.faces)
+    with np.load(out/"mesh.npz") as data:
+        for step, patch in zip((first, last), patches):
+            assert (step["start_vertex"], step["start_face"]) == (v, f)
+            end_v, end_f = v + step["added_vertices"], f + step["added_faces"]
+            np.testing.assert_array_equal(roles[v:end_v], _vertex_flags(patch))
+            np.testing.assert_array_equal(data["vertices"][v:end_v], patch["vertices"])
+            np.testing.assert_array_equal(data["faces"][f:end_f], patch["faces"] + v)
+            v, f = end_v, end_f
+        assert v == len(data["vertices"]) == len(roles)
+        assert f == len(data["faces"])

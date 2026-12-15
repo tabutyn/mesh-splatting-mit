@@ -64,10 +64,12 @@ the quantized geometry before gzip. The default MVM1 layout supports
 older readers. Both report position error, face collapse from rounding
 and the size of each page. Use the GLB for standard glTF tools.
 
-After fusion, [check the mesh against independent depth maps and landmarks](docs/support.md)
+After fusion, [check the mesh against calibrated depth maps and sparse landmarks](docs/support.md)
 to filter weakly supported backgrounds and disconnected fragments. For
 difficult gaps, [compare stereo pairs across missing rays](docs/completion.md)
-before baking. For close-range views, [MVD1 streaming](docs/lod.md) adds
+before baking. Completion labels stereo-confirmed fits, inferred vertices
+and rim anchors in a [separate array](docs/completion.md#vertex-provenance).
+For close-range views, [MVD1 streaming](docs/lod.md) adds
 two levels of measured edge displacement in independently downloadable
 patches. Optional [photo tiles](docs/photos.md) provide sharper image
 samples where the source photographs support them. The

@@ -8,6 +8,7 @@ boundary conditions. All lengths below are relative to the projection.
 
 import argparse
 from dataclasses import dataclass
+import hashlib
 from itertools import combinations
 import json
 from pathlib import Path
@@ -18,10 +19,15 @@ from scipy.sparse import coo_matrix, diags
 from scipy.sparse.csgraph import connected_components
 from scipy.sparse.linalg import spsolve
 
+from .bake import mesh_fingerprint
 from .colmap import read_scene, read_view
 from .core import Mesh, View
 from .fusion import _backproject
 from .stereo import _transform
+
+
+# Version 1 has four exclusive roles and one optional qualifier for anchors.
+_VERTEX_FLAGS = dict(input=1, anchor=2, stereo_confirmed=4, inferred=8, shared_anchor=16)
 
 
 @dataclass
@@ -541,7 +547,8 @@ def triangulate(view, z, recovered, verified, min_faces=12):
     group = labels[faces[np.arange(len(faces)), new[faces].argmax(1)]]
     anchors = ~new[rows]
     anchor_keys = group.repeat(3)[anchors]*np.int64(len(y)) + rows[anchors]
-    unique_groups = np.unique(anchor_keys) // len(y)
+    unique_keys = np.unique(anchor_keys)
+    unique_groups = unique_keys // len(y)
     active = np.bincount(group, minlength=n) >= min_faces
     active &= np.bincount(unique_groups, minlength=n) >= 2
     active &= np.bincount(labels[measured], minlength=n) >= 3
@@ -549,9 +556,14 @@ def triangulate(view, z, recovered, verified, min_faces=12):
     if not len(faces):
         return None
     used, inverse = np.unique(faces.ravel(), return_inverse=True)
+    # A rejected component must not make a retained anchor appear shared.
+    # Each (component, anchor) occurs once, regardless of incident face count.
+    retained_anchors = unique_keys[active[unique_groups]] % len(y)
+    shared = np.bincount(retained_anchors, minlength=len(y))[used] > 1
     return dict(vertices=vertices[used], faces=inverse.reshape(-1, 3),
                 colors=view.image[y[used], x[used]], measured=measured[used],
-                anchors=~new[used], pixels=np.column_stack((x[used], y[used])))
+                anchors=~new[used], shared_anchors=shared,
+                pixels=np.column_stack((x[used], y[used])))
 
 
 def recover(view, mesh, cameras, load, *, backend="cpu", max_pairs=24,
@@ -579,10 +591,20 @@ def recover(view, mesh, cameras, load, *, backend="cpu", max_pairs=24,
     photo[y, x] = patch["measured"]
     distances = ndi.distance_transform_edt(~photo)[y[inferred], x[inferred]]
     report.update(added_faces=len(patch["faces"]), anchors=int(patch["anchors"].sum()),
+                  shared_anchors=int(patch["shared_anchors"].sum()),
                   observed=int(patch["measured"].sum()),
                   interpolated=int(inferred.sum()),
                   max_stereo_distance_px=float(distances.max(initial=0)))
     return patch, report
+
+
+def _vertex_flags(patch):
+    """Use the retained vertex order, after face filtering and compaction."""
+    flags = np.full(len(patch["vertices"]), _VERTEX_FLAGS["inferred"], np.uint8)
+    flags[patch["measured"]] = _VERTEX_FLAGS["stereo_confirmed"]
+    flags[patch["anchors"]] = _VERTEX_FLAGS["anchor"]
+    flags[patch["shared_anchors"]] |= _VERTEX_FLAGS["shared_anchor"]
+    return flags
 
 
 def complete(scene, source, output, *, references=(), limit=1, max_side=576,
@@ -609,7 +631,9 @@ def complete(scene, source, output, *, references=(), limit=1, max_side=576,
         photo = read_photo(photos, frames[i])
         return View(frames[i].name, photo.camera, photo.rgb.astype("f")/255, photo.mask)
 
-    evidence = dict(input_faces=len(mesh.faces), candidates=len(scores), increments=[],
+    provenance = []
+    evidence = dict(input_faces=len(mesh.faces), input_vertices=len(mesh.vertices),
+                    candidates=len(scores), increments=[],
                     settings=dict(max_side=max_side, planes=planes, window=window,
                                   max_span=max_span, silhouettes=silhouettes, max_pairs=max_pairs))
     for score, name in scores:
@@ -619,14 +643,29 @@ def complete(scene, source, output, *, references=(), limit=1, max_side=576,
         patch, report = recover(view, mesh, cameras, support, volume_mib=volume_mib,
                                 backend=backend, max_pairs=max_pairs, planes=planes,
                                 window=window, max_span=max_span, silhouettes=silhouettes)
-        evidence["increments"].append(dict(report, priority=score, start_face=len(mesh.faces)))
+        evidence["increments"].append(dict(report, priority=score, start_face=len(mesh.faces),
+                                           start_vertex=len(mesh.vertices),
+                                           added_vertices=0 if patch is None else len(patch["vertices"])))
         if patch is None:
             continue
+        provenance.append((len(mesh.vertices), _vertex_flags(patch)))
         faces = np.vstack((mesh.faces, patch["faces"] + len(mesh.vertices)))
         mesh = Mesh(np.vstack((mesh.vertices, patch["vertices"])), faces)
         colors = np.vstack((colors, patch["colors"]))
     evidence["output_faces"] = len(mesh.faces)
+    evidence["output_vertices"] = len(mesh.vertices)
+    flags = np.full(len(mesh.vertices), _VERTEX_FLAGS["input"], np.uint8)
+    for start, roles in provenance:
+        flags[start:start+len(roles)] = roles
+    added = flags[evidence["input_vertices"]:]
+    counts = {name: int(np.count_nonzero(added & bit)) for name, bit in _VERTEX_FLAGS.items()}
+    counts["input"] = evidence["input_vertices"]
+    evidence["provenance"] = dict(file="vertex_provenance.npy", dtype="uint8", version=1,
+                                  flags=_VERTEX_FLAGS.copy(), counts=counts,
+                                  mesh_sha256=mesh_fingerprint(mesh.vertices, mesh.faces),
+                                  flags_sha256=hashlib.sha256(flags).hexdigest())
     np.savez(output/"mesh.npz", vertices=mesh.vertices, faces=mesh.faces, colors=colors)
+    np.save(output/"vertex_provenance.npy", flags, allow_pickle=False)
     (output/"completion.json").write_text(json.dumps(evidence, indent=2), encoding="utf-8")
     return evidence
 
