@@ -21,6 +21,10 @@ Runtime dependencies are installed separately. See the upstream notices for
 Binary distributions may include other components with their own notices.
 Check the exact distributions before redistributing them.
 
+The optional [CUDA backend](cuda.md) adds CuPy and NVIDIA's runtime and
+compiler packages. Their licenses remain separate. No NVIDIA binaries
+are bundled in this project's wheel.
+
 Data, pretrained models and third-party software remain subject to their
 respective terms. This project's license does not grant rights to any of
 those materials or establish patent clearance. Keep private datasets and

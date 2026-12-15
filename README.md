@@ -1,9 +1,11 @@
 # Mesh Splatting MIT
 
-Fit an opaque triangle mesh to calibrated photos, render new views, and export
-an OBJ with a baked texture. This independent, [MIT-licensed](LICENSE) CPU
-implementation uses NumPy, SciPy and Pillow. It runs without CUDA, pretrained
-weights, or an external rasterizer.
+Fit an opaque triangle mesh to calibrated photos, render new views, or convert
+aligned Gaussian surveys into textured terrain. Export an OBJ with its atlas
+or a self-contained GLB for a terrain scene. This independent
+[MIT-licensed](LICENSE) implementation runs on CPU with NumPy, SciPy and
+Pillow. Optional CUDA kernels accelerate geometry gradients, appearance
+fitting and photo fusion.
 
 ![Same held-out camera with vertex shading, residual face texture, and ray-traced target](docs/comparison.png)
 
@@ -36,6 +38,41 @@ The demo generates analytic sphere images with a separate ray tracer. It
 fits eight views, evaluates the ninth, and writes a side-by-side comparison,
 metrics, a model, and a textured mesh. No dataset download is needed.
 
+## NVIDIA acceleration
+
+With a compatible NVIDIA GPU and driver, install the CUDA extra in your
+active environment. The kernels compile on first use.
+
+```sh
+python -m pip install -e ".[cuda,test]"
+meshsplat demo --backend cuda --out runs/gpu
+python -m meshsplat.cuda_benchmark
+```
+
+On a GeForce GTX 1080 the synthetic 8,192-triangle appearance benchmark
+took 0.108 s on CUDA and 4.297 s on CPU for the median warm fit. See
+[setup, benchmark scope and memory limits](docs/cuda.md) for details.
+
+## Convert a Gaussian survey into textured terrain
+
+Start with aligned, binary Gaussian PLYs in a Y-up frame and the corresponding
+calibrated photos. These sample bounds cover 1,024 × 512 world units with
+one grid sample per unit. Adapt the bounds, spacing and cuts to your survey.
+
+```sh
+meshsplat-terrain west.ply east.ply --bounds 0 -256 1024 256 --spacing 1 --cuts 512 --levels 4 --out runs/geometry
+meshsplat-bake data/scene runs/geometry --backend cuda --level 0 --side 4096 --out runs/textured
+```
+
+Open `runs/textured/combined.glb` for the entire site. Each slice also has
+a textured GLB, an OBJ with MTL and PNG, and a coverage image. Remove
+`--backend cuda` for CPU processing. Both modes stream the photographs.
+For a larger area, keep the grid spacing fixed and add slices as needed.
+Triangle counts then grow with the covered area. The grid stores one
+height per horizontal location, so caves and overhangs cannot be recovered.
+See [terrain conversion](docs/terrain.md) and [texture baking](docs/baking.md)
+for coordinate transforms, camera groups and detail levels.
+
 ## Fit your own scene
 
 Use an undistorted [COLMAP model](https://colmap.github.io/format.html)
@@ -64,8 +101,8 @@ meshsplat export runs/demo/model.npz --resolution 16 --out runs/baked.obj
   prefix. `--limit` takes the first N matching names in sorted order.
   `--holdout 4` then reserves images 4, 8, 12 and so on for evaluation.
   A precomputed camera solve or sparse cloud can include all views.
-- **Choose the seed.** Supply a triangulated OBJ in the camera solve's world
-  coordinates for the most control. Otherwise the initializer triangulates
+- **Choose the seed.** Supply a triangulated OBJ or a terrain NPZ in the
+  camera solve's world coordinates. Otherwise the initializer triangulates
   co-visible sparse points. When an export strips observations, it estimates
   visibility with a coarse depth buffer. Sparse data can produce holes,
   overlaps, and bridges across depth boundaries.
@@ -103,12 +140,11 @@ There is no head-to-head benchmark against published systems yet.
 
 ## Scope and provenance
 
-This is a reference implementation for small scenes and patches. It expects
-estimated camera poses, holds the selected images in RAM, and processes all
-soft fragments of a training view together. `--max-samples` bounds the sparse
-appearance fit, not total memory. Start with 8–16 views at 128–256 pixels on
-the long side. Large unbounded scenes need spatial partitioning and a
-faster backend.
+The differentiable `fit` command targets individual scenes and patches. It
+holds the selected images in RAM and processes all soft fragments of a
+training view together. `--max-samples` bounds the number of sparse rows.
+Start with 8–16 views at 128–256 pixels on the long side. Use the separate
+terrain and photo baking commands for large aerial surveys.
 
 [Research and method notes](docs/method.md) explain which ideas were adapted
 from MeshSplatting, CF-Splat, T²-Splat and Beyond Vertex Interpolation.

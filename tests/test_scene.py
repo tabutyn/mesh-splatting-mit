@@ -72,3 +72,14 @@ def test_reject_distortion_and_escaped_image(tmp_path):
     (tmp_path / "sparse/0/cameras.txt").write_text("7 SIMPLE_RADIAL 40 32 32 20 16 0.05")
     with pytest.raises(ValueError, match="Undistort"):
         read_scene(tmp_path)
+
+
+def test_fit_from_terrain_geometry(tmp_path):
+    _fixture(tmp_path, False)
+    seed = tmp_path / "tile.npz"
+    np.savez(seed, vertices=[[-0.6, -0.5, 0], [0.6, -0.5, 0], [0, 0.5, 0]],
+             faces=[[0, 1, 2]], colors=np.full((3, 3), 0.5))
+    main(["fit", str(tmp_path), "--mesh", str(seed), "--steps", "0", "--out", str(tmp_path / "out")])
+    with np.load(seed) as data:
+        fitted = Model.load(tmp_path / "out" / "model.npz")
+        np.testing.assert_array_equal(fitted.mesh.vertices, data["vertices"])

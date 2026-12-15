@@ -3,12 +3,13 @@
 import argparse
 import json
 from pathlib import Path
+from time import perf_counter
 
 import numpy as np
 
 from .assets import export_obj, read_obj, save_image
 from .colmap import asset_path, read_scene, read_view, seed_mesh
-from .core import Model
+from .core import Mesh, Model
 from .demo import BACKGROUND, make_scene
 from .fit import fit
 from .raster import rasterize
@@ -56,11 +57,12 @@ def _evaluate(model, views, out):
     return results
 
 
-def _write(out, model, views, test):
+def _write(out, model, views, test, backend, seconds):
     out.mkdir(exist_ok=True, parents=True)
     model.save(out / "model.npz")
     export_obj(model, out / "mesh.obj")
-    metrics = dict(vertices=len(model.mesh.vertices), faces=len(model.mesh.faces),
+    metrics = dict(backend=backend, fit_seconds=seconds, vertices=len(model.mesh.vertices),
+                   faces=len(model.mesh.faces),
                    training_views=len(views), held_out=_evaluate(model, test, out))
     (out / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(metrics, indent=2))
@@ -82,11 +84,19 @@ def _fit(args):
         return [read_view(args.scene, f, args.max_side, not args.no_masks) for f in items]
 
     views = load(train)
-    mesh = read_obj(args.mesh) if args.mesh else seed_mesh(views, train, points)
+    if args.mesh is None:
+        mesh = seed_mesh(views, train, points)
+    elif args.mesh.suffix.lower() == ".npz":
+        with np.load(args.mesh, allow_pickle=False) as data:
+            mesh = Mesh(data["vertices"], data["faces"])
+    else:
+        mesh = read_obj(args.mesh)
+    start = perf_counter()
     model = fit(mesh, views, steps=args.steps, background=args.background, texture=args.texture,
                 face_budget=args.face_budget, directional=not args.diffuse,
-                max_samples=args.max_samples)
-    _write(args.out, model, views, load(test))
+                max_samples=args.max_samples, backend=args.backend)
+    seconds = perf_counter() - start
+    _write(args.out, model, views, load(test), args.backend, seconds)
 
 
 def _demo(args):
@@ -96,13 +106,16 @@ def _demo(args):
     views = [read_view(scene, f, args.width) for f in frames]
     train, test = views[:-1], views[-1:]
     seed = read_obj(scene / "seed.obj")
-    model = fit(seed, train, steps=args.steps, background=BACKGROUND, texture=8, face_budget=800)
+    start = perf_counter()
+    model = fit(seed, train, steps=args.steps, background=BACKGROUND, texture=8,
+                face_budget=800, backend=args.backend)
+    seconds = perf_counter() - start
     # Refit the same vertex model on exactly the final geometry for the ablation.
-    base = fit(model.mesh, train, steps=0, background=BACKGROUND, texture=0)
+    base = fit(model.mesh, train, steps=0, background=BACKGROUND, texture=0, backend=args.backend)
     base_result = _evaluate(base, test, args.out / "vertex-only")
     (args.out / "vertex-only" / "metrics.json").write_text(
         json.dumps(dict(held_out=base_result), indent=2) + "\n", encoding="utf-8")
-    _write(args.out, model, train, test)
+    _write(args.out, model, train, test, args.backend, seconds)
     print(f"Vertex-only held-out PSNR: {base_result[0]['psnr_db']:.2f} dB")
     summary = np.hstack((render(base, test[0].camera), render(model, test[0].camera), test[0].image))
     save_image(args.out / "comparison.png", summary)
@@ -148,7 +161,7 @@ def main(argv=None):
     inspect.set_defaults(run=_inspect)
     train = commands.add_parser("fit", parents=[source], help="fit a calibrated scene")
     train.add_argument("--out", type=Path, required=True)
-    train.add_argument("--mesh", type=Path, help="triangulated OBJ in the COLMAP coordinate system")
+    train.add_argument("--mesh", type=Path, help="triangulated OBJ or NPZ in COLMAP coordinates")
     train.add_argument("--max-side", type=_positive, default=256)
     train.add_argument("--max-samples", type=_positive, default=500_000)
     train.add_argument("--steps", type=_nonnegative, default=24, help="geometry updates, 0 freezes positions")
@@ -159,6 +172,9 @@ def main(argv=None):
     train.add_argument("--holdout", type=_nonnegative, default=0, help="reserve every Nth image")
     train.add_argument("--no-masks", action="store_true", help="ignore the masks/ directory")
     train.set_defaults(run=_fit)
+    for command in (train, demo):
+        command.add_argument("--backend", choices=("cpu", "cuda"), default="cpu",
+                             help="encoding backend (default: cpu)")
 
     image = commands.add_parser("render", help="render a camera from any compatible COLMAP scene")
     image.add_argument("model", type=Path)
@@ -176,5 +192,5 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         args.run(args)
-    except (OSError, ValueError, KeyError, np.linalg.LinAlgError) as exc:
+    except (OSError, ValueError, KeyError, RuntimeError, np.linalg.LinAlgError) as exc:
         parser.error(str(exc))

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "mesh-splatting-mit"
 version = "0.1.0"
-description = "CPU reference implementation of differentiable triangle splatting for opaque mesh reconstruction"
+description = "Differentiable triangle splatting for opaque mesh reconstruction on CPU and CUDA"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
@@ -14,9 +14,22 @@ dependencies = ["numpy>=1.24", "scipy>=1.10", "Pillow>=10"]
 
 [project.optional-dependencies]
 test = ["pytest>=8"]
+cuda = [
+    "cupy-cuda12x>=14,<15",
+    "nvidia-cuda-nvrtc-cu12>=12.6,<13",
+    "nvidia-cuda-runtime-cu12>=12.6,<13",
+]
+
+[project.urls]
+Repository = "https://github.com/tabutyn/mesh-splatting-mit"
+
+[tool.setuptools.package-data]
+meshsplat = ["*.cu"]
 
 [project.scripts]
 meshsplat = "meshsplat.cli:main"
+meshsplat-terrain = "meshsplat.terrain:main"
+meshsplat-bake = "meshsplat.bake:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -73,7 +73,7 @@ def _appearance(mesh, views, background, terms, resolution, max_samples):
     return model, scores
 
 
-def _geometry(mesh, views, background, steps, max_samples):
+def _geometry(mesh, views, background, steps, max_samples, appearance, gradient):
     """Adam on shared positions with a local edge-length trust region."""
     initial = mesh.vertices.copy()
     scale = np.full(len(initial), np.inf)
@@ -90,12 +90,12 @@ def _geometry(mesh, views, background, steps, max_samples):
         if i % len(views) == 0:
             order = rng.permutation(len(views))
         if i % max(8, len(views)) == 0:
-            model, _ = _appearance(mesh, views, background, 1, 0, max_samples)
+            model, _ = appearance(mesh, views, background, 1, 0, max_samples)
             colors = model.coefficients[:, 0].clip(0, 1)
         view = views[order[i % len(views)]]
         progress = i / max(1, steps - 1)
-        _, grad = splat_loss(mesh, view.camera, colors, view.image, background,
-                             radius=1.8 - 1.35 * progress, mask=view.mask)
+        _, grad = gradient(mesh, view.camera, colors, view.image, background,
+                           radius=1.8 - 1.35 * progress, mask=view.mask)
         first = 0.9 * first + 0.1 * grad
         second = 0.999 * second + 0.001 * grad**2
         direction = first / (1 - 0.9**(i + 1)) / (np.sqrt(second / (1 - 0.999**(i + 1))) + 1e-8)
@@ -106,7 +106,7 @@ def _geometry(mesh, views, background, steps, max_samples):
 
 
 def fit(mesh: Mesh, views, *, background=(0, 0, 0), steps=24, face_budget=None,
-        texture=6, directional=True, max_samples=500_000) -> Model:
+        texture=6, directional=True, max_samples=500_000, backend="cpu") -> Model:
     """Fit an opaque mesh to calibrated RGB views. Does not mutate the input."""
     if not views or steps < 0 or max_samples < len(views):
         raise ValueError("Need training views, nonnegative steps and at least one sample per view")
@@ -123,13 +123,21 @@ def fit(mesh: Mesh, views, *, background=(0, 0, 0), steps=24, face_budget=None,
             raise ValueError(f"Invalid boolean mask for {v.name}")
     if face_budget is not None and face_budget < len(mesh.faces):
         raise ValueError(f"Face budget is below the initial {len(mesh.faces)} faces")
-    mesh = _geometry(mesh, views, background, steps, max_samples)
+    if backend == "cuda":
+        from .cuda import appearance
+        from .gpu_geometry import splat_loss as gradient
+    elif backend == "cpu":
+        appearance, gradient = _appearance, splat_loss
+    else:
+        raise ValueError("Backend must be 'cpu' or 'cuda'")
+    if steps:
+        mesh = _geometry(mesh, views, background, steps, max_samples, appearance, gradient)
     if face_budget:
         while len(mesh.faces) < face_budget:
-            _, scores = _appearance(mesh, views, background, 1, 0, max_samples)
+            _, scores = appearance(mesh, views, background, 1, 0, max_samples)
             updated = refine(mesh, scores, face_budget)
             if len(updated.faces) == len(mesh.faces):
                 break
             mesh = updated
-    model, _ = _appearance(mesh, views, background, 4 if directional else 1, texture, max_samples)
+    model, _ = appearance(mesh, views, background, 4 if directional else 1, texture, max_samples)
     return model

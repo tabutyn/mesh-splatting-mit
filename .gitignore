@@ -8,3 +8,11 @@ build/
 dist/
 runs/
 data/
+*.glb
+*.ply
+*.obj
+*.mtl
+*.npz
+*.sog
+.env
+.env.*

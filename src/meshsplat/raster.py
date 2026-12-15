@@ -58,17 +58,19 @@ def _fragments(mesh: Mesh, camera: Camera, radius: float):
 def rasterize(mesh: Mesh, camera: Camera):
     """Opaque two-sided z-buffer. Return flat pixel IDs, face IDs and weights."""
     size = camera.width * camera.height
-    depth = np.zeros(size)
+    depth = np.zeros(size, dtype=np.float32)
     face = np.full(size, -1, dtype=int)
     weights = np.empty((size, 3))
     for p, f, q, _ in _fragments(mesh, camera, 0):
         iz = q.sum(axis=1)
-        # Inverse depth wins, with deterministic face order at shared edges.
-        order = np.lexsort((f, -iz, p))
+        # Use the same single-precision depth key as CUDA. Inverting two
+        # coplanar triangles can otherwise shift a shared edge by one ULP.
+        key = iz.astype(np.float32)
+        order = np.lexsort((f, -key, p))
         pick = order[np.r_[True, np.diff(p[order]) != 0]]
-        pick = pick[iz[pick] > depth[p[pick]]]
+        pick = pick[key[pick] > depth[p[pick]]]
         pixel = p[pick]
-        depth[pixel] = iz[pick]
+        depth[pixel] = key[pick]
         face[pixel] = f[pick]
         weights[pixel] = q[pick] / iz[pick, None]
     pixel = np.flatnonzero(face >= 0)
