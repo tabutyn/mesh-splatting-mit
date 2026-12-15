@@ -18,7 +18,16 @@ def _fragments(mesh: Mesh, camera: Camera, radius: float):
     """
     h = camera.project(mesh.vertices)[mesh.faces]
     z = h[:, :, 2]
-    ids = np.flatnonzero((z.max(axis=1) >= _NEAR) & (np.abs(np.linalg.det(h)) > 1e-12))
+    candidate = z.max(axis=1) >= _NEAR
+    if radius == 0:
+        # A face crossing the camera plane otherwise scans the entire frame.
+        # Test homogeneous half-spaces before division, matching CUDA. A
+        # soft kernel may reach beyond these planes, so leave it untouched.
+        for coord, extent in ((h[:, :, 0], camera.width), (h[:, :, 1], camera.height)):
+            candidate &= coord.max(axis=1) >= 0
+            candidate &= (coord - extent * z).min(axis=1) <= 0
+    ids = np.flatnonzero(candidate)
+    ids = ids[np.abs(np.linalg.det(h[ids])) > 1e-12]
     if not len(ids):
         return
     h, z = h[ids], z[ids]

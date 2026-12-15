@@ -100,3 +100,20 @@ def test_all_invalid_and_zero_residual(gpu):
     np.testing.assert_array_equal(model.coefficients[:, 0], 0.5)
     np.testing.assert_array_equal(model.coefficients[:, 1:], 0)
     assert np.max(errors) < 1e-8
+
+
+def test_streamed_color_prior_and_camera_counts(gpu):
+    mesh, views = _observations()
+    colors = np.full(mesh.vertices.shape, [0.27, 0.51, 0.82])
+    counts = {}
+    records = [SimpleNamespace(name=v.name, camera=v.camera) for v in views]
+    args = mesh, records, [0, 0, 0], 4, 2, 400
+    model, _ = gpu.appearance(*args, decoded=iter(views), colors=colors,
+                              progress=counts.__setitem__)
+    assert counts == {"0": 100, "1": 0, "2": 100, "3": 100}
+    np.testing.assert_allclose(model.coefficients[4:, 0], colors[4:])
+    np.testing.assert_array_equal(model.coefficients[4:, 1:], 0)
+    with pytest.raises(ValueError, match="prior"):
+        gpu.appearance(*args, decoded=iter(views), colors=colors*2)
+    with pytest.raises(ValueError, match="Invalid CUDA RGB"):
+        gpu.appearance(*args, decoded=reversed(views))

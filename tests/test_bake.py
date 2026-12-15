@@ -7,14 +7,15 @@ from PIL import Image
 import pytest
 
 from meshsplat import Camera, Mesh, View
-from meshsplat.bake import bake, run, run_tiles
-from meshsplat.bake_export import save_glb
+from meshsplat.bake import _chart_indices, _lattice, bake, run
+from meshsplat.bake_export import pages
 
 
-def _plane():
-    vertices = [[-1, 0, -1], [1, 0, -1], [-1, 0, 1], [1, 0, 1]]
-    mesh = Mesh(vertices, [[0, 2, 1], [2, 3, 1]])
-    camera = Camera(64, 64, 32, 32, 32, 32, [[1, 0, 0], [0, 0, 1], [0, -1, 0]], [0, 0, 2])
+def _square():
+    # A wall with zero extent along Z, facing the camera at the origin.
+    mesh = Mesh([[-1, -1, 2], [1, -1, 2], [-1, 1, 2], [1, 1, 2]],
+                [[0, 2, 1], [2, 3, 1]])
+    camera = Camera(64, 64, 32, 32, 32, 32, np.eye(3), [0, 0, 0])
     return mesh, camera
 
 
@@ -22,66 +23,86 @@ def _image(color):
     return np.full((64, 64, 3), color, dtype=np.float32)
 
 
-def test_validity_mask_and_fallback():
-    mesh, camera = _plane()
-    base = np.full((4, 3), [0, 0, 1])
+def test_masked_wall_retains_prior_outside_observations():
+    mesh, cam = _square()
     mask = np.indices((64, 64))[1] < 32
-    view = View("one", camera, _image([1, 0, 0]), mask)
-    surface, cover, stats = bake(mesh, base, [view], side=80)
-    assert 0.46 < stats["photo_coverage"] < 0.5
+    view = View("camera", cam, _image([1, 0, 0]), mask)
+    prior = np.full((4, 3), [0, 0, 1])
+    surface, cover, stats = bake(mesh, prior, [view], resolution=8)
+    assert stats["photo_coverage"] == 0.5
     assert stats["contributing_cameras"] == 1 and stats["multiview_coverage"] == 0
-    assert cover[40, 12] == 255 and cover[40, 65] == 80 and cover[0, 0] == 0
-    assert surface.texture.getpixel((12, 40)) == (255, 0, 0)
-    assert surface.texture.getpixel((65, 40)) == (0, 0, 255)
+    assert stats["unique_samples"] == 64
+    assert stats["surface_texels"] == 72
+    assert cover[0].getpixel((1, 1)) == 255 and cover[0].getpixel((1, 8)) == 80
+    assert surface.textures[0].getpixel((1, 1)) == (255, 0, 0)
+    assert surface.textures[0].getpixel((1, 8)) == (0, 0, 255)
     view.mask[:] = False
     with pytest.raises(ValueError, match="No valid"):
-        bake(mesh, base, [view], side=80)
+        bake(mesh, prior, [view])
 
 
-def test_two_cameras_and_chart_rotation():
-    mesh, camera = _plane()
-    a = View("r", camera, _image([1, 0, 0]))
-    b = View("b", camera, _image([0, 0, 1]))
-    surface, _, stats = bake(mesh, np.full((4, 3), 0.5), [a, b], axis=(1, 0), side=48)
-    assert stats["multiview_coverage"] == 1.0
-    np.testing.assert_allclose(surface.texture.getpixel((23, 23)), [128, 0, 128], atol=1)
-    assert surface.uv[0, 1] < surface.uv[1, 1]
-    assert surface.uv[2, 0] < surface.uv[0, 0]
+@pytest.mark.parametrize("resolution", [2, 3, 4, 7])
+def test_lattice_shared_edges_and_interpolation(resolution):
+    mesh, _ = _square()
+    samples, _, edge_ids, n_edges = _lattice(mesh, np.zeros_like(mesh.vertices), resolution)
+    assert len(samples.points) == resolution**2
+    seen = [set(), set()]
+    for u, v, selected in _chart_indices(mesh, edge_ids, n_edges, resolution, 0, 2):
+        s = resolution - 1
+        expected = np.array([s - u - v, u, v]) / s
+        np.testing.assert_allclose(samples.points[selected], expected @ mesh.vertices[mesh.faces], atol=1e-6)
+        for k in range(2):
+            seen[k].add(selected[k])
+    assert len(seen[0] & seen[1]) == resolution
+    assert len(seen[0] | seen[1]) == len(samples.points)
 
 
-def test_camera_depth_rejects_occluded_patch():
-    patch, _ = _plane()
-    # Two disjoint XZ patches line up along the same camera rays. Only the
-    # nearer one should receive the photograph's red color.
-    front = patch.vertices * 0.3 + [0, 1, -1]
-    back = patch.vertices * 0.5
-    mesh = Mesh(np.vstack((front, back)), np.vstack((patch.faces, patch.faces + 4)))
-    k = np.sqrt(0.5)
-    camera = Camera(64, 64, 52, 52, 32, 32, [[1, 0, 0], [0, k, k], [0, -k, k]], [0, 0, 4 * k])
-    view = View("one", camera, _image([1, 0, 0]))
-    surface, _, _ = bake(mesh, np.full((8, 3), [0, 1, 0]), [view], side=128)
-    atlas = np.asarray(surface.texture)
-    for start, expected in ((0, [255, 0, 0]), (4, [0, 255, 0])):
-        center = surface.uv[start:start + 4].mean(axis=0)
-        x, y = (center * surface.texture.size).astype(int)
-        np.testing.assert_array_equal(atlas[y, x], expected)
+def test_visibility_rejects_back_wall_on_same_camera_rays():
+    front, cam = _square()
+    mesh = Mesh(np.vstack((front.vertices, front.vertices * 2)),
+                np.vstack((front.faces, front.faces + 4)))
+    view = View("front", cam, _image([1, 0, 0]))
+    surface, _, stats = bake(mesh, np.full((8, 3), [0, 1, 0]), [view], resolution=8)
+    assert stats["photo_coverage"] == 0.5
+    assert surface.textures[0].getpixel((3, 3)) == (255, 0, 0)
+    assert surface.textures[0].getpixel((3, 13)) == (0, 255, 0)
 
 
-def test_glb_embeds_both_images_and_chart_indices(tmp_path):
-    mesh, cam = _plane()
-    surfaces = []
-    for rgb in ([0, 1, 0], [0.25, 0.5, 0.75]):
-        surface = bake(mesh, np.zeros((4, 3)), [View("photo", cam, _image(rgb))], side=48)[0]
-        surfaces.append(surface)
-    path = tmp_path / "combined.glb"
-    save_glb(surfaces, path)
-    blob = path.read_bytes()
+def test_geometry_rotates_with_camera_without_changing_texture():
+    mesh, cam = _square()
+    # Rotate the surface out of its initial plane and compensate the pose.
+    rotation = np.array([[0, 0, -1], [0, 1, 0], [1, 0, 0]])
+    other = Mesh(mesh.vertices @ rotation.T, mesh.faces)
+    camera = Camera(64, 64, 32, 32, 32, 32, rotation.T, [0, 0, 0])
+    y, x = np.indices((64, 64))
+    rgb = np.dstack((x / 63, y / 63, (x+y)/126))
+    base = np.full((4, 3), 0.5)
+    results = []
+    for geom, c in ((mesh, cam), (other, camera)):
+        surface, _, stats = bake(geom, base, [View("a", c, rgb), View("b", c, 1-rgb)])
+        assert stats["multiview_coverage"] == 1
+        results.append(np.asarray(surface.textures[0]))
+    np.testing.assert_array_equal(*results)
+
+
+def test_obj_and_glb_roundtrip(tmp_path):
+    mesh, _ = _square()
+    photos = tmp_path / "images"
+    photos.mkdir()
+    (tmp_path / "cameras.txt").write_text("1 PINHOLE 64 64 32 32 32 32\n")
+    (tmp_path / "images.txt").write_text("1 1 0 0 0 0 0 0 1 camera.png\n\n")
+    Image.new("RGB", (64, 64), (36, 77, 192)).save(photos / "camera.png")
+    path = tmp_path / "mesh.npz"
+    np.savez(path, vertices=mesh.vertices, faces=mesh.faces, colors=np.full((4, 3), 0.5))
+    out = tmp_path / "out"
+    surface = run(tmp_path, path, out, scale=2, offset=[4, 6, 8])
+    blob = (out / "combined.glb").read_bytes()
     magic, version, size, n, kind = struct.unpack_from("<4sIII4s", blob)
     assert (magic, version, size, kind) == (b"glTF", 2, len(blob), b"JSON")
-    doc = json.loads(blob[20:20 + n])
-    assert doc["scenes"][0]["nodes"] == [0, 1]
-    payload = blob[28 + n:]
+    doc = json.loads(blob[20:20+n])
+    payload = memoryview(blob)[28+n:]
     assert len(payload) == doc["buffers"][0]["byteLength"]
+    assert len(doc["meshes"][0]["primitives"]) == 1
 
     def data(view_id):
         view = doc["bufferViews"][view_id]
@@ -89,76 +110,28 @@ def test_glb_embeds_both_images_and_chart_indices(tmp_path):
         assert start % 4 == 0
         return payload[start:start + view["byteLength"]]
 
-    for i, terrain in enumerate(surfaces):
-        primitive = doc["meshes"][i]["primitives"][0]
-        material = doc["materials"][primitive["material"]]
-        index = material["pbrMetallicRoughness"]["baseColorTexture"]["index"]
-        png = doc["images"][doc["textures"][index]["source"]]
-        with Image.open(BytesIO(data(png["bufferView"]))) as image:
-            np.testing.assert_array_equal(image, terrain.texture)
-        for key, source in (("POSITION", mesh.vertices), ("TEXCOORD_0", terrain.uv)):
-            attr = doc["accessors"][primitive["attributes"][key]]
-            buf = np.frombuffer(data(attr["bufferView"]), "<f4")
-            np.testing.assert_allclose(buf.reshape(source.shape), source)
-        faces = np.frombuffer(data(doc["accessors"][primitive["indices"]]["bufferView"]), "<u4")
-        np.testing.assert_array_equal(faces, mesh.faces.ravel())
-
-
-def test_bake_calibrated_scene_and_world_transform(tmp_path):
-    mesh, _ = _plane()
-    sparse = tmp_path / "sparse"
-    sparse.mkdir()
-    (sparse / "cameras.txt").write_text("1 PINHOLE 64 64 32 32 32 32\n")
-    (sparse / "images.txt").write_text("1 1 -1 0 0 0 0 2 1 camera.png\n\n")
-    photos = tmp_path / "images"
-    photos.mkdir()
-    Image.new("RGB", (64, 64), (36, 77, 192)).save(photos / "camera.png")
-    path = tmp_path / "mesh.npz"
-    np.savez(path, vertices=mesh.vertices, faces=mesh.faces, colors=np.full((4, 3), 0.5))
-    out = tmp_path / "out"
-    surface = run(tmp_path, path, out, side=64, scale=2, offset=[4, 6, 8])
-    np.testing.assert_allclose(surface.mesh.vertices, 2 * mesh.vertices + [4, 6, 8])
-    assert surface.texture.getpixel((28, 32)) == (36, 77, 192)
+    vertex = np.frombuffer(data(0), "<f4").reshape(-1, 5)
+    expected = (mesh.vertices * 2 + [4, 6, 8])[mesh.faces].reshape(-1, 3)
+    np.testing.assert_allclose(vertex[:, :3], expected)
+    assert (vertex[:, 3:] > 0).all() and (vertex[:, 3:] < 1).all()
+    with Image.open(BytesIO(data(doc["images"][0]["bufferView"]))) as image:
+        np.testing.assert_array_equal(image, surface.textures[0])
+        for u, v in vertex[:, 3:]:
+            assert image.getpixel((int(u*image.width), int(v*image.height))) == (36, 77, 192)
+    assert "map_Kd albedo.png" in (out / "mesh.mtl").read_text()
+    assert "f 1/1 3/2 2/3" in (out / "mesh.obj").read_text()
     assert json.loads((out / "bake.json").read_text())["photo_coverage"] == 1
-    assert "map_Kd albedo.png" in (out / "terrain.mtl").read_text()
-    assert "f 1/1 3/3 2/2" in (out / "terrain.obj").read_text()
     with pytest.raises(ValueError, match="must be empty"):
-        run(tmp_path, path, out, side=64)
+        run(tmp_path, path, out)
 
 
-def test_grouped_terrain_and_projection_transform(tmp_path):
-    scene = tmp_path / "scene"
-    (scene / "images").mkdir(parents=True)
-    (scene / "cameras.txt").write_text("1 SIMPLE_PINHOLE 64 64 32 32 32\n")
-    (scene / "images.txt").write_text(
-        "1 1 -1 0 0 0 0 2 1 a.png\n\n2 1 -1 0 0 0 0 2 1 b.png\n\n")
-    for f, color in (("a.png", "red"), ("b.png", "blue")):
-        Image.new("RGB", (64, 64), color).save(scene / "images" / f)
-    mesh, _ = _plane()
-    geometry = tmp_path / "geometry"
-    groups = {"slice-01": ["a.png"], "slice-02": ["b.png"]}
-    for name in groups:
-        (geometry / name).mkdir(parents=True)
-        np.savez(geometry / name / "lod-0.npz", vertices=mesh.vertices, faces=mesh.faces,
-                 colors=np.full((4, 3), 0.5))
-    grid = dict(levels=1, cut_rows=[0, 1, 2], axis=[0, 1], scale=10, translation=[1, 2, 3])
-    (geometry / "manifest.json").write_text(json.dumps(dict(grid=grid)))
-    out = tmp_path / "tiles"
-    with pytest.raises(ValueError, match="Camera groups"):
-        run_tiles(scene, geometry, out, side=48, groups={})
-    run_tiles(scene, geometry, out, side=48, groups=groups)
-    assert (out / "combined.glb").is_file()
-    for name, expected in (("slice-01", (255, 0, 0)), ("slice-02", (0, 0, 255))):
-        with Image.open(out / name / "albedo.png") as photo:
-            assert photo.getpixel((23, 24)) == expected
-        assert (out / name / "terrain.obj").read_text().splitlines()[1] == "v -9 2 -7"
-
-
-def test_no_hit_for_reversed_view_and_invalid_backend():
-    mesh, camera = _plane()
-    image = _image([1, 1, 1])
-    camera.translation[2] = -2
+def test_page_capacity_and_invalid_inputs():
+    charts = list(pages(2_000_000, 4))
+    assert sum(chart[1] for chart in charts) == 2_000_000
+    assert len(charts) == 2 and all(max(w, h) <= 8192 for _, _, w, h in charts)
+    mesh, cam = _square()
+    view = View("v", cam, _image([1, 0, 0]))
+    with pytest.raises(ValueError, match="samples"):
+        bake(mesh, np.zeros((4, 3)), [view], resolution=1)
     with pytest.raises(ValueError, match="No valid"):
-        bake(mesh, np.zeros((4, 3)), [View("v", camera, image)], side=64)
-    with pytest.raises(ValueError, match="backend"):
-        bake(mesh, np.zeros((4, 3)), [], side=64, backend="missing")
+        bake(Mesh(mesh.vertices, mesh.faces[:, ::-1]), np.zeros((4, 3)), [view])

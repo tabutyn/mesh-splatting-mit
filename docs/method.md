@@ -13,7 +13,12 @@ optimization schedule and file formats differ from the authors' systems.
 ## From calibrated views to a mesh
 
 The camera convention is world-to-camera `R X + t`, with x right, y down,
-z forward. Pixel centers are `(i+0.5, j+0.5)`. Points visible together are
+z forward. Pixel centers are `(i+0.5, j+0.5)`. The full [multiview
+pipeline](multiview.md) estimates depth from calibrated image patches and
+fuses cross-checked observations in a sparse 3D volume.
+
+The lightweight `fit` initializer uses a different sampling strategy for
+small experiments. Points visible together are
 triangulated in each image plane. Candidate faces receive votes across views.
 A local 3D spacing threshold and triangle quality test reject some bridges
 and slivers. A directed edge can occur only once. This constrains edge
@@ -55,7 +60,8 @@ scaling and ordering. The face grid adds four bilinear weights evaluated
 at (b₁, b₂). This yields a sparse matrix A shared by RGB.
 
 Minimize `||A X - Y||² + ||D^(1/2) (X - X₀)||²`. X₀ is mid-gray for
-the constant term and zero elsewhere. D is diagonal, with weights 0.02
+the constant term and zero elsewhere. The streamed `survey` command uses
+the fused mesh's RGB as the constant prior. D is diagonal, with weights 0.02
 for constant color, 2.0 for direction and 0.15 for texture. Each solve
 uses up to 64 Jacobi-preconditioned CG steps, applying the normal operator
 through sparse products. Sampling is deterministic. Images use normalized

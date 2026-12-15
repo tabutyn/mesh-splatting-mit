@@ -127,7 +127,12 @@ def _render(args):
     if frame is None:
         raise ValueError(f"No camera named {args.image}")
     model = Model.load(args.model)
-    save_image(args.out, render(model, frame.camera.resized(args.max_side)))
+    save_image(args.out, render(model, frame.camera.resized(args.max_side), backend=args.backend))
+
+
+def _survey(args):
+    from .survey import encode
+    encode(args.scene, args.mesh, args.out, texture=args.texture, max_samples=args.max_samples)
 
 
 def _nonnegative(s):
@@ -172,9 +177,14 @@ def main(argv=None):
     train.add_argument("--holdout", type=_nonnegative, default=0, help="reserve every Nth image")
     train.add_argument("--no-masks", action="store_true", help="ignore the masks/ directory")
     train.set_defaults(run=_fit)
-    for command in (train, demo):
-        command.add_argument("--backend", choices=("cpu", "cuda"), default="cpu",
-                             help="encoding backend (default: cpu)")
+
+    survey = commands.add_parser("survey", help="stream all cameras into a CUDA directional mesh fit")
+    survey.add_argument("scene", type=Path)
+    survey.add_argument("mesh", type=Path, help="colored triangle mesh NPZ in camera coordinates")
+    survey.add_argument("--texture", type=_nonnegative, default=2)
+    survey.add_argument("--max-samples", type=_positive, help="total pixel budget (default 10 per face)")
+    survey.add_argument("--out", type=Path, required=True)
+    survey.set_defaults(run=_survey)
 
     image = commands.add_parser("render", help="render a camera from any compatible COLMAP scene")
     image.add_argument("model", type=Path)
@@ -183,6 +193,9 @@ def main(argv=None):
     image.add_argument("--max-side", type=_positive)
     image.add_argument("--out", type=Path, required=True)
     image.set_defaults(run=_render)
+    for command in (train, demo, image):
+        command.add_argument("--backend", choices=("cpu", "cuda"), default="cpu",
+                             help="compute backend (default: cpu)")
     bake = commands.add_parser("export", help="bake a diffuse OBJ, MTL and PNG atlas")
     bake.add_argument("model", type=Path)
     bake.add_argument("--out", type=Path, required=True)

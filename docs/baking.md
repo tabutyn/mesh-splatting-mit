@@ -1,78 +1,79 @@
-# Bake photos onto terrain
+# Multiview photo textures
 
-Use the calibrated pinhole images and masks that correspond to your mesh.
-The baker needs a **Y-up heightfield** in the same coordinates as the camera
-solve. A single top-down UV chart cannot represent caves, overhangs or
-vertical walls. The grid from `python -m meshsplat.terrain` is suitable.
-
-## All terrain slices
-
-```sh
-python -m meshsplat.bake /data/scene /data/geometry --level 0 --side 4096 --out /data/textured
-```
-
-The geometry directory must contain the terrain generator's `manifest.json`
-and `slice-01/lod-0.npz`, etc. The baker applies the manifest's coordinate
-transform at export. Images are projected in the original calibrated frame.
-The destination must be new or empty. Keep datasets and outputs outside the
-repository.
-
-By default every image is checked for every slice. For large surveys pass
-`--camera-groups /data/camera-groups.json` with the exact COLMAP image names
-for each slice. A camera can appear in multiple groups.
-
-```json
-{
-  "slice-01": ["flight/a.png", "flight/b.png"],
-  "slice-02": ["flight/b.png", "flight/c.png"]
-}
-```
-
-Use `--backend cuda` for GPU photo fusion when the optional CUDA backend is
-installed. The CPU path is the default. Both paths read one image at a time
-with one more image prefetched. `--max-image-size 1024` limits the long edge
-of source images, while `--side` controls the texture's long edge. Peak memory
-grows roughly quadratically with texture resolution.
-
-## One custom mesh
+Bake an oriented triangle mesh directly from calibrated photographs. The
+surface can contain walls, folds, overhangs and disconnected components.
+The baker uses the same projection and occlusion conventions as the opaque
+renderer. The output includes an embedded-texture GLB and an OBJ with MTL
+and PNG files.
 
 ```sh
-python -m meshsplat.bake /data/scene /data/patch.npz --images /data/photos.txt --out /data/patch-bake
+python -m meshsplat.bake data/scene runs/fused/mesh.npz --out runs/textured --backend cuda
 ```
 
-The NPZ contains `vertices` (N×3 XYZ), `faces` (M×3 zero-based triangle
-indices) and `colors` (N×3 fallback RGB, normalized to [0,1]). The optional
-text file contains one image name per line. Set `--axis X Z` to align the
-texture's vertical direction to a horizontal world vector. The default
-is positive Z. Optional `--scale S --offset X Y Z` exports vertices at
-`S * scene_position + offset`. Use meters for glTF.
+Omit `--backend cuda` for the CPU implementation. The mesh NPZ contains
+`vertices` (N×3 XYZ in the camera solve's coordinates), `faces` (M×3
+zero-based indices) and `colors` (N×3 fallback RGB in [0,1]). The multiview
+fusion stage produces these arrays. Provide outward face winding, so front
+faces point toward the cameras that observe them.
 
-## Files and coverage
+The scene uses calibrated pinhole COLMAP cameras, matching images and
+optional nonzero-valid masks. The baker uses every camera by default.
+Use `--images names.txt` for a subset with one exact image name per line.
+`--max-image-size N` limits the long side of each photo and scales its
+intrinsics accordingly. One photo is prefetched while the current view is
+processed.
 
-Each slice has its own portable `terrain.glb` with embedded PNG and unlit
-material. The equivalent `terrain.obj`, `terrain.mtl` and `albedo.png` must
-stay together. Multi-slice runs also produce `combined.glb` with one textured
-node per slice in the shared output frame.
+## Projection and sampling
 
-- `preview.png` is a reduced view of the atlas.
-- `coverage.png` distinguishes directly observed texels (255), mesh color
-  fallback (80), and empty chart space (0).
-- `bake.json` records triangle counts, surface coverage fractions, accepted
-  samples, contributing cameras, texel spacing and the export transform.
-  Coverage measures valid observations. It does not establish camera accuracy
-  or test novel-view quality.
+Each face has a triangular lattice of samples. Adjacent faces share vertex
+and edge samples by index, including when their local edge directions differ.
+Interior samples are independent. For each view the full mesh is rasterized
+to a z-buffer. A sample needs geometric support within the bilinear footprint
+and all four taps must pass the image mask. Closer surfaces reject hidden
+samples, allowing a small tolerance for subpixel depth variation. Cameras
+that see the back of a face contribute no color.
 
-## Method and tradeoffs
+Fusion favors front-facing, well-resolved observations. Frame borders and
+large discrepancies from the input color get lower weights. Unsupported
+samples retain interpolated input colors. The mesh topology is unchanged.
+One-pixel gutters and extrapolation across the diagonal reduce texture
+bleeding. Very small triangles and silhouettes can still have few valid
+observations. Inconsistent lighting, poses, or moving surfaces can blur
+the fused colors.
 
-The baker interpolates positions, smoothed normals and fallback colors at
-texel centers. It rejects atlas blocks outside each camera frustum. A coarse
-depth buffer over projected surface samples suppresses occluded observations.
-Each accepted bilinear footprint must have four valid mask samples. Fusion
-favors nearby, face-on projections, fades image borders and downweights
-colors far from the mesh prior. Texels without observations retain their
-interpolated mesh color. A four-texel gutter reduces filtering artifacts.
+## Quality and memory
 
-The depth test is approximate and confined to each slice. Check steep slopes
-and tile edges for visibility errors. Inconsistent exposure, camera pose or
-moving foliage can cause blurry patches. Smaller atlas sizes reduce memory
-and runtime but may miss small or disconnected terrain features.
+`--resolution 4` allocates four samples along each edge, including endpoints.
+A value of 2 gives vertex colors at the corners. Increase the resolution for
+coarse meshes with large faces. To estimate the number of **unique** samples
+for resolution R, use
+
+```text
+vertices + (R - 2) × edges + (R - 2) × (R - 3) / 2 × faces
+```
+
+At R=4, a closed mesh with a million faces has approximately 4.5 million
+unique samples. Sample buffers require about 56 bytes per sample during
+fusion, in addition to geometry, photos, the depth buffer and temporary
+arrays. CUDA retains the sample buffers on the GPU. The final atlas uses
+(R + 2)² pixels per face including padding. Large meshes use multiple
+texture pages of at most 8192×8192 pixels.
+
+## Outputs
+
+Use a new or empty output directory. Projection happens in the original
+camera frame. Optional `--scale S --offset X Y Z` applies
+`exported_position = S * position + offset` afterwards. Use meters for glTF.
+
+- `combined.glb` contains all pages and their photo textures. Each UV seam
+  needs distinct corners, so glTF uses a nonindexed triangle list.
+- `mesh.obj` shares the original positions and references independent UVs.
+  Keep it with `mesh.mtl`, `albedo.png` and any numbered albedo pages.
+- `coverage.png` and subsequent pages mark observed samples (255), fallback
+  samples (80) and unused or padded pixels (0).
+- `bake.json` reports mesh, page, camera and observation counts. Coverage
+  measures triangular lattice texels including shared edge occurrences in
+  each chart. Use held-out views to evaluate reconstruction quality separately.
+
+Use unlit materials and linear texture filtering without mipmaps for small
+per-triangle patches. The GLB specifies these settings.

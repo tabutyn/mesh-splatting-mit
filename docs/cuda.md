@@ -26,7 +26,8 @@ retain their respective licenses. This repository distributes its own
 CUDA C++ source. NVRTC compiles the kernels at runtime. The tested machine
 loaded NVRTC from the Python environment with no system toolkit on PATH.
 
-Select `--backend cuda` explicitly. CPU is the default. If the GPU setup is
+Select `--backend cuda` for dual-backend commands. The streamed `survey`
+command requires CUDA. Distance-field fusion runs on CPU. If GPU setup is
 missing, the CUDA path reports an error so a run cannot silently benchmark
 the CPU. CuPy normally caches compiled kernels in the user profile. Set
 `CUPY_CACHE_DIR` to a writable path to preserve compiled kernels if that
@@ -42,6 +43,21 @@ meshsplat fit data/scene --backend cuda --out runs/recolor --mesh seed.obj --ste
 The first command selects a small subset and trains positions and appearance.
 The second uses a supplied mesh in the camera coordinate frame and keeps
 positions fixed. Use `--prefix` and `--limit` to keep related cameras together.
+
+## Reproduce the stereo benchmark
+
+After `meshsplat demo --out runs/demo`, run
+
+```sh
+python -m meshsplat.stereo_benchmark runs/demo/scene --reference orbit-09.png --supports orbit-04.png orbit-05.png orbit-06.png --near 3.1 --far 5.3 --planes 96
+```
+
+This times one decoded reference group from host RGB through host depth and
+confidence. The tool reports a CPU solve, the first GPU solve and three
+warm GPU solves. Compare confidence classifications and depth differences
+alongside speed. Image decoding, volumetric fusion and export are excluded.
+The CUDA sweep stores one float32 per pixel per depth plane and needs
+additional memory for inputs and outputs.
 
 ## Reproduce the appearance benchmark
 
@@ -82,12 +98,11 @@ two CLI runs' `metrics.json` using the same inputs and options.
   coverage, occlusion and interpolated colors in reverse order. Shared
   vertex gradients accumulate in float64. The host handles the position
   update and optional edge splits. Dense overdraw increases sorting cost.
-- The [terrain baker](baking.md) uses a separate CUDA path. It uploads
+- The [mesh baker](baking.md) uses a separate CUDA path. It uploads
   the surface samples once, streams one photo and mask at a time, and
-  uses depth and color passes over visible atlas tiles. Projection,
+  uses a triangle depth pass followed by visibility-weighted sampling. Projection,
   visibility, bilinear sampling and weighted accumulation run on the
   GPU. Atlas layout, image decoding, padding and file exports use the CPU.
-  The terrain grid generator itself runs on the CPU.
 - Each warp scans a triangle's projected rectangle. The z-buffer packs
   float32 inverse depth and inverted face ID into a single 64-bit key.
   The highest key selects the nearer triangle, then the smaller face ID.

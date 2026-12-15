@@ -1,4 +1,4 @@
-"""Bake calibrated photos into a continuous UV map for Y-up terrain meshes."""
+"""Bake calibrated multiview photographs onto an arbitrary oriented triangle mesh."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -9,174 +9,187 @@ import time
 
 import numpy as np
 from PIL import Image
-from scipy.ndimage import binary_dilation, minimum_filter
 
-from .bake_export import Surface, export_obj, save_glb
+from .bake_export import Surface, asset_name, export_obj, pages, save_glb
 from .colmap import read_scene, read_view
 from .core import Mesh
+from .raster import rasterize
 
 
 @dataclass
 class _Samples:
-    pixels: np.ndarray
     points: np.ndarray
     normals: np.ndarray
     colors: np.ndarray
-    centers: np.ndarray
-    half_size: np.ndarray
-    ranges: np.ndarray
-
-    def project(self, camera):
-        """Reject whole atlas blocks outside the camera's four side planes."""
-        r = camera.rotation
-        p = camera.intrinsics @ r
-        planes = np.array([p[0], p[1], camera.width * p[2] - p[0],
-                           camera.height * p[2] - p[1]], dtype=np.float32)
-        center = camera.center.astype(np.float32)
-        visible = ((self.centers - center) @ planes.T + self.half_size @ np.abs(planes.T) >= 0)
-        blocks = self.ranges[np.all(visible, axis=1)]
-        if not len(blocks):
-            return
-        # Keep temporary buffers small even for high, wide-angle cameras.
-        for piece in range(0, len(blocks), 64):
-            starts, sizes = blocks[piece:piece + 64].T
-            offsets = starts - np.cumsum(sizes) + sizes
-            ids = np.arange(sizes.sum()) + np.repeat(offsets, sizes)
-            h = (self.points[ids] - center) @ p.T.astype(np.float32)
-            u, v, z = h.T
-            ok = (z > 1e-8) & (u >= 0.5 * z) & (v >= 0.5 * z)
-            ok &= (u < (camera.width - 0.5) * z) & (v < (camera.height - 0.5) * z)
-            if ok.any():
-                yield ids[ok], h[ok]
 
 
-def _uv_layout(vertices, side, axis):
-    """An orthographic chart with isotropic texel spacing, in PNG row order."""
-    z = np.array(axis, dtype=float)
-    if z.shape != (2,) or not np.isfinite(z).all() or np.linalg.norm(z) < 1e-12:
-        raise ValueError("Expected a nonzero horizontal direction")
-    if not 16 <= side <= 8192:
-        raise ValueError("Atlas long edge must be between 16 and 8192")
-    z /= np.linalg.norm(z)
-    xz = vertices[:, (0, 2)] @ np.array([[z[1], z[0]], [-z[0], z[1]]])
-    extent = np.ptp(xz, axis=0)
-    if min(extent) <= 0:
-        raise ValueError("Terrain must span both X and Z")
-    pitch = extent.max() / (side - 9)
-    uv = (xz - xz.min(axis=0)) / pitch + 4.5
-    width, height = np.rint(np.ceil(extent / pitch - 1e-8) + 9).astype(int)
-    return uv, int(width), int(height), pitch
+def _edges(mesh):
+    """Deduplicate undirected edges without sorting a large array of triples."""
+    n = len(mesh.vertices)
+    keys = np.empty(mesh.faces.shape, dtype=np.int64)
+    for j in range(3):
+        a, b = mesh.faces[:, j], mesh.faces[:, (j + 1) % 3]
+        keys[:, j] = np.minimum(a, b) * n + np.maximum(a, b)
+    unique, inv = np.unique(keys.ravel(), return_inverse=True)
+    return np.column_stack((unique // n, unique % n)).astype(np.int32), inv.reshape(-1, 3).astype(np.int32)
 
 
-def _raster(mesh, uv, width, height):
-    """One affine face hit per texel. Only single-valued heightfields qualify."""
-    tri = uv[mesh.faces]
-    a = tri[:, 0]
-    mat = tri[:, 1:] - a[:, None]
-    if np.any(np.abs(np.linalg.det(mat)) < 1e-12):
-        raise ValueError("Vertical or degenerate face in the XZ chart")
-    inv = np.linalg.inv(mat)
-    start = np.floor(tri.min(axis=1)).astype(int)
-    w, h = (np.ceil(tri.max(axis=1)).astype(int) - start).T
-    end = np.cumsum(w * h, dtype=np.int64)
-    hit = np.full(width * height, -1, dtype=np.int32)
-    for lo in range(0, end[-1], 250_000):
-        seq = np.arange(lo, min(end[-1], lo + 250_000))
-        f = np.searchsorted(end, seq, side="right")
-        local = seq - end[f] + w[f] * h[f]
-        x, y = start[f, 0] + local % w[f], start[f, 1] + local // w[f]
-        st = np.einsum("ni,nij->nj", np.c_[x + 0.5, y + 0.5] - a[f], inv[f])
-        keep = (st >= -1e-7).all(axis=1) & (st.sum(axis=1) <= 1 + 1e-7)
-        hit[y[keep] * width + x[keep]] = f[keep]
-    pixels = np.flatnonzero(hit >= 0)
-    if not len(pixels):
-        raise ValueError("No chart coverage. Increase the atlas resolution")
-    block = pixels // width // 64 * ((width + 63) // 64) + (pixels % width) // 64
-    order = np.argsort(block, kind="stable")
-    starts = np.flatnonzero(np.r_[True, np.diff(block[order]) != 0])
-    ranges = np.column_stack((starts, np.diff(np.r_[starts, len(order)])))
-    return pixels[order], hit, a, inv, ranges
+def _normals(mesh):
+    result = np.zeros_like(mesh.vertices)
+    for lo in range(0, len(mesh.faces), 100_000):
+        f = mesh.faces[lo:lo + 100_000]
+        x, y, z = mesh.vertices[f].transpose(1, 0, 2)
+        area = np.cross(y - x, z - x)
+        for col in f.T:
+            np.add.at(result, col, area)
+    result /= np.maximum(np.linalg.norm(result, axis=1, keepdims=True), 1e-30)
+    return result.astype(np.float32)
 
 
-def _samples(mesh, colors, uv, width, height):
-    pixels, hit, a, inv, ranges = _raster(mesh, uv, width, height)
-    v0, v1, v2 = mesh.vertices[mesh.faces].transpose(1, 0, 2)
-    normal = np.cross(v1 - v0, v2 - v0)
-    normal[normal[:, 1] < 0] *= -1
-    smooth = np.zeros_like(mesh.vertices)
-    for corners in mesh.faces.T:
-        np.add.at(smooth, corners, normal)
-    smooth /= np.maximum(np.linalg.norm(smooth, axis=1, keepdims=True), 1e-20)
-    positions = np.empty((len(pixels), 3), dtype=np.float32)
-    normals, bases = np.empty_like(positions), np.empty_like(positions)
-    for start in range(0, len(pixels), 150_000):
-        section = slice(start, start + 150_000)
-        ids = pixels[section]
-        face = hit[ids]
-        xy = np.column_stack((ids % width, ids // width)) + 0.5
-        st = np.einsum("ni,nij->nj", xy - a[face], inv[face])
-        bary = np.column_stack((1 - st.sum(axis=1), st))
-        corners = mesh.faces[face]
-        for src, dst in ((mesh.vertices, positions), (smooth, normals), (colors, bases)):
-            dst[section] = np.einsum("ni,nij->nj", bary, src[corners])
-    normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-20)
-    lo = np.minimum.reduceat(positions, ranges[:, 0], axis=0)
-    hi = np.maximum.reduceat(positions, ranges[:, 0], axis=0)
-    return _Samples(pixels, positions, normals, bases, (lo + hi) / 2, (hi - lo) / 2, ranges)
+def _inside(s):
+    return [(u, v) for v in range(1, s) for u in range(1, s - v)]
 
 
-def _sample_image(image, u, v):
-    u, v = u - 0.5, v - 0.5
-    x, y = u.astype(np.int32), v.astype(np.int32)
-    du = (u - x).astype(np.float32)[:, None]
-    dv = (v - y).astype(np.float32)[:, None]
-    a = image[y, x] * (1 - du) + image[y, x + 1] * du
-    b = image[y + 1, x] * (1 - du) + image[y + 1, x + 1] * du
-    return a * (1 - dv) + b * dv
+def _lattice(mesh, colors, resolution):
+    """Store each vertex and edge sample once, regardless of face incidence."""
+    s = resolution - 1
+    edges, edge_ids = _edges(mesh)
+    inner = _inside(s)
+    nv = len(mesh.vertices)
+    first_inner = nv + (s - 1) * len(edges)
+    n = first_inner + len(inner) * len(mesh.faces)
+    if n > 100_000_000:
+        raise ValueError("Too many surface samples. Reduce --resolution or split the mesh")
+    samples = _Samples(*(np.empty((n, 3), dtype=np.float32) for _ in range(3)))
+    values = (samples.points, samples.normals, samples.colors)
+    samples.points[:nv] = mesh.vertices
+    samples.normals[:nv] = _normals(mesh)
+    samples.colors[:nv] = colors
+    for lo in range(0, len(edges), 100_000):
+        a, b = edges[lo:lo + 100_000].T
+        for k in range(1, s):
+            start = nv + (k - 1) * len(edges) + lo
+            for data in values:
+                data[start:start + len(a)] = ((s - k) * data[a] + k * data[b]) / s
+    for lo in range(0, len(mesh.faces), 100_000):
+        a, b, c = mesh.faces[lo:lo + 100_000].T
+        for k, (u, v) in enumerate(inner):
+            start = first_inner + k * len(mesh.faces) + lo
+            for data in values:
+                data[start:start + len(a)] = ((s - u - v) * data[a] + u * data[b] + v * data[c]) / s
+    for lo in range(nv, n, 250_000):
+        normals = samples.normals[lo:lo + 250_000]
+        normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-20)
+    # This scale only caps the relative preference for close cameras.
+    idx = edges[::max(1, len(edges) // 100_000)]
+    pitch = np.median(np.linalg.norm(mesh.vertices[idx[:, 0]] - mesh.vertices[idx[:, 1]], axis=1)) / s
+    if not pitch > 0:
+        raise ValueError("Mesh has zero-length edges")
+    return samples, float(pitch), edge_ids, len(edges)
 
 
-def _integrate(samples, view, pitch, accum, weight, count):
-    c = view.camera
-    # Splat surface samples into a conservative low-resolution camera depth
-    # buffer. Include masked and back-facing samples as possible occluders.
-    cell = max(1, c.width // 320)
-    depth = np.full(((c.height + cell - 1) // cell, (c.width + cell - 1) // cell),
-                    np.inf, dtype=np.float32)
-    pieces = []
-    for ids, h in samples.project(c):
-        z = h[:, 2].copy()
-        uv = h[:, :2] / z[:, None]
-        np.minimum(uv, [c.width - 0.501, c.height - 0.501], out=uv)
-        x, y = (uv / cell).astype(np.int32).T
-        np.minimum.at(depth, (y, x), z)
-        pieces.append((ids, uv, z))
-    depth = minimum_filter(depth, size=3)
+def _chart_indices(mesh, edge_ids, n_edges, resolution, lo, hi):
+    """Map the right triangle's barycentric lattice to shared sample indices."""
+    s = resolution - 1
+    f = mesh.faces[lo:hi]
+    nv = len(mesh.vertices)
+    for j, (x, y) in enumerate(((0, 0), (s, 0), (0, s))):
+        yield x, y, f[:, j]
+        for k in range(1, s):
+            u, v = ((k, 0), (s - k, k), (0, s - k))[j]
+            step = np.where(f[:, j] < f[:, (j + 1) % 3], k, s - k)
+            yield u, v, nv + (step - 1) * n_edges + edge_ids[lo:hi, j]
+    start = nv + (s - 1) * n_edges
+    for k, (u, v) in enumerate(_inside(s)):
+        yield u, v, start + len(mesh.faces) * k + np.arange(lo, hi)
+
+
+def _pack(mesh, rgb, counts, edge_ids, n_edges, resolution):
+    """Extrude chart borders. Predict the first outside row for diagonal filtering."""
+    textures, coverage = [], []
+    observed, multi = 0, 0
+    size = resolution + 2
+    s = resolution - 1
+    for start, count, w, h in pages(len(mesh.faces), resolution):
+        atlas = np.zeros((h, w, 3), dtype=np.uint8)
+        mask = np.zeros((h, w), dtype=np.uint8)
+        cols = w // size
+        for base in range(0, count, 32_000):
+            ids = np.arange(base, min(base + 32_000, count))
+            x, y = (ids % cols) * size + 1, (ids // cols) * size + 1
+            lo = start + base
+            for u, v, selected in _chart_indices(mesh, edge_ids, n_edges, resolution, lo, lo + len(ids)):
+                atlas[y + v, x + u] = rgb[selected]
+                valid = counts[selected]
+                mask[y + v, x + u] = np.where(valid > 0, 255, 80)
+                observed += np.count_nonzero(valid)
+                multi += np.count_nonzero(valid > 1)
+            # Extrapolate across the hypotenuse so a bilinear lookup on this
+            # edge reproduces the same two endpoint colors from either face.
+            for u in range(1, s + 1):
+                v = s + 1 - u
+                a = atlas[y + v - 1, x + u].astype(np.int16)
+                b = atlas[y + v, x + u - 1]
+                c = atlas[y + v - 1, x + u - 1]
+                atlas[y + v, x + u] = (a + b - c).clip(0, 255)
+            for t in range(s + 1):
+                atlas[y - 1, x + t] = atlas[y, x + t]
+                atlas[y + t, x - 1] = atlas[y + t, x]
+            atlas[y - 1, x - 1] = atlas[y, x]
+            atlas[y + s + 1, x] = atlas[y + s, x]
+            atlas[y, x + s + 1] = atlas[y, x + s]
+        textures.append(Image.fromarray(atlas))
+        coverage.append(Image.fromarray(mask))
+    return Surface(mesh, resolution, textures), coverage, int(observed), int(multi)
+
+
+def _depth(mesh, camera):
+    pixel, face, bary = rasterize(mesh, camera)
+    depth = np.full(camera.width * camera.height, np.inf, dtype=np.float32)
+    z = camera.project(mesh.vertices)[:, 2]
+    depth[pixel] = np.einsum("ij,ij->i", bary, z[mesh.faces[face]])
+    return depth.reshape(camera.height, camera.width)
+
+
+def _integrate(samples, mesh, view, pitch, accum, weight, count):
+    camera = view.camera
+    depth = _depth(mesh, camera)
+    center = camera.center.astype(np.float32)
+    projection = (camera.intrinsics @ camera.rotation).astype(np.float32)
+    focal = min(camera.fx, camera.fy)
     accepted = 0
-    for ids, uv, z in pieces:
-        x, y = (uv / cell).astype(np.int32).T
-        tolerance = np.maximum(2 * pitch, 3 * cell * z / min(c.fx, c.fy))
-        valid = (z - depth[y, x]) <= tolerance
-        if view.mask is not None:
-            u, v = (uv - 0.5).astype(np.int32).T
-            valid &= view.mask[v, u] & view.mask[v, u + 1]
-            valid &= view.mask[v + 1, u] & view.mask[v + 1, u + 1]
-        ids, uv = ids[valid], uv[valid]
-        delta = c.center.astype(np.float32) - samples.points[ids]
-        dist = np.linalg.norm(delta, axis=1)
-        cosine = np.einsum("ij,ij->i", delta, samples.normals[ids]) / dist
-        front = cosine > 0.08
-        if not front.any():
+    for lo in range(0, len(samples.points), 150_000):
+        pts = samples.points[lo:lo + 150_000]
+        h = (pts - center) @ projection.T
+        u, v, z = h.T
+        u, v = u / np.maximum(z, 1e-6), v / np.maximum(z, 1e-6)
+        keep = (z >= 1e-6) & (u >= 0.5) & (v >= 0.5)
+        keep &= (u < camera.width - 0.5) & (v < camera.height - 0.5)
+        ids = np.flatnonzero(keep) + lo
+        if not len(ids):
             continue
-        ids, uv = ids[front], uv[front]
-        u, v = uv.T
-        edge = np.minimum(np.minimum(u, c.width - u), np.minimum(v, c.height - v))
-        border = np.minimum(1, edge / (0.12 * min(c.width, c.height)))
-        density = np.minimum(4, (pitch * min(c.fx, c.fy)) / dist[front])
-        # Favor nearby, face-on observations. Feather frame boundaries and
-        # downweight strong disagreement with the mesh's low-frequency color.
-        color = _sample_image(view.image, u, v)
+        u, v, z = u[keep], v[keep], z[keep]
+        x, y = (u - 0.5).astype(int), (v - 0.5).astype(int)
+        delta = center - samples.points[ids]
+        inv_dist = 1 / np.linalg.norm(delta, axis=1)
+        cosine = np.einsum("ij,ij->i", delta, samples.normals[ids]) * inv_dist
+        nearest = np.minimum.reduce((depth[y, x], depth[y, x+1], depth[y+1, x], depth[y+1, x+1]))
+        tolerance = 1.5 * z / (focal * np.maximum(cosine, 0.15))
+        valid = np.isfinite(nearest) & (z - nearest <= tolerance) & (cosine > 0.08)
+        if view.mask is not None:
+            valid &= view.mask[y, x] & view.mask[y, x+1] & view.mask[y+1, x] & view.mask[y+1, x+1]
+        ids = ids[valid]
+        x, y, u, v = x[valid], y[valid], u[valid], v[valid]
+        du, dv = (u - 0.5 - x)[:, None], (v - 0.5 - y)[:, None]
+        image = view.image
+        a = image[y, x] * (1 - du) + image[y, x+1] * du
+        b = image[y+1, x] * (1 - du) + image[y+1, x+1] * du
+        color = a * (1 - dv) + b * dv
         diff = np.mean(np.abs(color - samples.colors[ids]), axis=1)
-        w = (cosine[front] * density)**4 * border**2 / (1 + (diff / 0.22)**2)
+        edge = np.minimum.reduce((u, camera.width - u, v, camera.height - v))
+        border = np.minimum(1, edge / (0.12 * min(camera.width, camera.height)))
+        strength = cosine[valid] * np.minimum(4, pitch * focal * inv_dist[valid])
+        w = strength**4 * border**2 / (1 + (diff / 0.22)**2)
         accum[ids] += color * w[:, None]
         weight[ids] += w
         count[ids] += 1
@@ -184,32 +197,22 @@ def _integrate(samples, view, pitch, accum, weight, count):
     return accepted
 
 
-def _gutter(image, active, radius=4):
-    """Extrude colors over empty chart edges for bilinear and mip filtering."""
-    for _ in range(radius):
-        y, x = np.nonzero(binary_dilation(active) & ~active)
-        for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-            sy, sx = np.clip(y + dy, 0, active.shape[0] - 1), np.clip(x + dx, 0, active.shape[1] - 1)
-            keep = active[sy, sx]
-            image[y[keep], x[keep]] = image[sy[keep], sx[keep]]
-        active[y, x] = True
-
-
-def _integrate_views(samples, views, pitch, progress):
+def _integrate_views(mesh, samples, views, pitch, progress):
     accum = np.zeros_like(samples.colors)
     weights = np.zeros(len(accum), dtype=np.float32)
     count = np.zeros(len(accum), dtype=np.uint32)
     used, total = 0, 0
     for total, view in enumerate(views, 1):
-        hits = _integrate(samples, view, pitch, accum, weights, count)
+        hits = _integrate(samples, mesh, view, pitch, accum, weights, count)
         used += int(hits > 0)
         if progress:
             progress(total, hits)
     return accum, weights, count, used, total
 
 
-def bake(mesh, colors, views, *, side=4096, axis=(0, 1), progress=None, backend="cpu"):
-    """Fuse an iterable of masked RGB views. Returns surface, coverage and stats."""
+
+def bake(mesh, colors, views, *, resolution=4, progress=None, backend="cpu"):
+    """Fuse surface color from calibrated masked photos with opaque visibility."""
     if backend == "cuda":
         from .gpu_bake import integrate_views
     elif backend == "cpu":
@@ -219,24 +222,26 @@ def bake(mesh, colors, views, *, side=4096, axis=(0, 1), progress=None, backend=
     colors = np.asarray(colors, dtype=np.float32)
     if (colors.shape != mesh.vertices.shape or not np.isfinite(colors).all() or
             colors.min() < 0 or colors.max() > 1):
-        raise ValueError("Provide one finite RGB fallback in [0,1] per vertex")
-    uv, width, height, pitch = _uv_layout(mesh.vertices, side, axis)
-    samples = _samples(mesh, colors, uv, width, height)
-    accum, weights, count, used, total = integrate_views(samples, views, pitch, progress)
+        raise ValueError("Provide one finite fallback RGB value per vertex in [0,1]")
+    if not 2 <= resolution <= 64:
+        raise ValueError("Use 2 to 64 samples per triangle edge")
+    samples, pitch, edge_ids, n_edges = _lattice(mesh, colors, resolution)
+    accum, weights, count, used, total = integrate_views(mesh, samples, views, pitch, progress)
     if not used:
-        raise ValueError("No valid photo projections. Check mesh coordinates, cameras and masks")
-    valid = weights > 0
-    np.divide(accum, weights[:, None], out=samples.colors, where=valid[:, None])
-    atlas = np.zeros((height, width, 3), dtype=np.uint8)
-    atlas.reshape(-1, 3)[samples.pixels] = np.rint(samples.colors.clip(0, 1) * 255).astype(np.uint8)
-    coverage = np.zeros((height, width), dtype=np.uint8)
-    coverage.flat[samples.pixels] = np.where(valid, 255, 80)
-    _gutter(atlas, coverage != 0)
-    stats = dict(backend=backend, width=width, height=height, scene_units_per_texel=float(pitch),
-                 cameras=total, contributing_cameras=used, surface_texels=len(accum),
-                 observed_texels=int(valid.sum()), photo_coverage=float(np.mean(valid)),
-                 multiview_coverage=float(np.mean(count > 1)), accepted_samples=int(count.sum()))
-    return Surface(mesh, uv / [width, height], Image.fromarray(atlas)), coverage, stats
+        raise ValueError("No valid projections. Check calibration, masks and outward face winding")
+    for lo in range(0, len(count), 200_000):
+        section = slice(lo, lo + 200_000)
+        w = weights[section, None]
+        np.divide(accum[section], w, out=samples.colors[section], where=w > 0)
+    rgb = np.rint(samples.colors.clip(0, 1) * 255).astype(np.uint8)
+    del samples, accum, weights
+    surface, coverage, observed, multi = _pack(mesh, rgb, count, edge_ids, n_edges, resolution)
+    n = len(mesh.faces) * resolution * (resolution + 1) // 2
+    stats = dict(backend=backend, resolution=resolution, pages=[list(i.size) for i in surface.textures],
+                 cameras=total, contributing_cameras=used, surface_texels=n, observed_texels=observed,
+                 photo_coverage=observed / n, multiview_coverage=multi / n,
+                 unique_samples=len(count), accepted_samples=int(count.sum()))
+    return surface, coverage, stats
 
 
 def _load(path):
@@ -257,12 +262,12 @@ def _views(scene, frames, size):
             yield previous.result()
 
 
-def run(scene, source, out, *, side=4096, axis=(0, 1), names=None, scale=1.0,
+def run(scene, source, out, *, resolution=4, names=None, scale=1.0,
         offset=(0, 0, 0), max_image_size=None, backend="cpu"):
-    """Bake a mesh NPZ in scene space and export in optionally scaled world space."""
+    """Bake in the calibrated frame, then optionally scale and translate for export."""
     if out.exists() and any(out.iterdir()):
         raise ValueError(f"Output directory must be empty: {out}")
-    if not np.isfinite(scale) or scale <= 0 or not np.isfinite(offset).all():
+    if not np.isfinite(scale) or scale <= 0 or np.shape(offset) != (3,) or not np.isfinite(offset).all():
         raise ValueError("Expected a positive scale and finite offset")
     if max_image_size is not None and max_image_size < 2:
         raise ValueError("Expected input image size of at least 2 pixels")
@@ -274,93 +279,45 @@ def run(scene, source, out, *, side=4096, axis=(0, 1), names=None, scale=1.0,
         if len(frames) != len(names):
             raise ValueError("One or more requested cameras were not found")
     mesh, colors = _load(source)
-    views = _views(scene, frames, max_image_size)
 
     def progress(n, hits):
         if n % 25 == 0 or n == len(frames):
             print(f"{n}/{len(frames)} cameras, {hits} samples in last image, "
                   f"{time.perf_counter() - start:.1f} s", flush=True)
 
-    surface, coverage, stats = bake(mesh, colors, views, side=side, axis=axis,
-                                    progress=progress, backend=backend)
-    surface.mesh = Mesh(surface.mesh.vertices * scale + offset, mesh.faces)
+    surface, coverage, stats = bake(mesh, colors, _views(scene, frames, max_image_size),
+                                    resolution=resolution, progress=progress, backend=backend)
+    surface.mesh = Mesh(mesh.vertices * scale + offset, mesh.faces)
     out.mkdir(exist_ok=True, parents=True)
-    surface.texture.save(out / "albedo.png", compress_level=3)
-    Image.fromarray(coverage).save(out / "coverage.png")
-    preview = surface.texture.copy()
-    preview.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
-    preview.save(out / "preview.png")
-    export_obj(surface, out / "terrain.obj")
-    save_glb([surface], out / "terrain.glb")
+    for i, (atlas, mask) in enumerate(zip(surface.textures, coverage)):
+        atlas.save(out / asset_name("albedo", i), compress_level=3)
+        mask.save(out / asset_name("coverage", i), compress_level=3)
+    save_glb(surface, out / "combined.glb")
+    export_obj(surface, out / "mesh.obj")
     stats.update(vertices=len(mesh.vertices), triangles=len(mesh.faces), scale=float(scale),
-                 offset=list(offset), world_units_per_texel=float(scale * stats["scene_units_per_texel"]),
-                 elapsed_seconds=time.perf_counter() - start)
+                 offset=list(offset), elapsed_seconds=time.perf_counter() - start)
     (out / "bake.json").write_text(json.dumps(stats, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(stats), flush=True)
     return surface
 
 
-def run_tiles(scene, geometry, out, *, level=0, side=4096, groups=None, max_image_size=None,
-              backend="cpu"):
-    """Texture every slice at one LOD from a meshsplat.terrain output directory."""
-    if out.exists() and any(out.iterdir()):
-        raise ValueError(f"Output directory must be empty: {out}")
-    manifest = json.loads((geometry / "manifest.json").read_text(encoding="utf-8"))
-    grid = manifest["grid"]
-    tiles = [f"slice-{i:02}" for i in range(1, len(grid["cut_rows"]))]
-    if not tiles or not 0 <= level < grid["levels"]:
-        raise ValueError("No tiles at the requested terrain level")
-    if groups is not None:
-        if not isinstance(groups, dict) or set(groups) != set(tiles):
-            raise ValueError("Camera groups must match the terrain slice names")
-        available = {f.name for f in read_scene(scene, with_points=False)[0]}
-        for group in groups.values():
-            if (not isinstance(group, list) or not group or
-                    not all(isinstance(name, str) and name in available for name in group)):
-                raise ValueError("Expected a nonempty list of known image names per slice")
-    surfaces = []
-    for name in tiles:
-        print(f"Baking {name}", flush=True)
-        source = geometry / name / f"lod-{level}.npz"
-        surface = run(scene, source, out / name, side=side, axis=grid["axis"],
-                      names=groups[name] if groups is not None else None,
-                      scale=grid["scale"], offset=grid["translation"], max_image_size=max_image_size,
-                      backend=backend)
-        surfaces.append(surface)
-    save_glb(surfaces, out / "combined.glb")
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("scene", type=Path, help="calibrated pinhole COLMAP dataset")
-    parser.add_argument("mesh", type=Path, help="Y-up NPZ or meshsplat.terrain output directory")
+    parser.add_argument("mesh", type=Path, help="oriented NPZ mesh with vertices, faces and colors")
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--side", type=int, default=4096)
+    parser.add_argument("--resolution", type=int, default=4, help="samples along each triangle edge")
     parser.add_argument("--backend", choices=["cpu", "cuda"], default="cpu")
     parser.add_argument("--max-image-size", type=int)
-    single = parser.add_argument_group("single NPZ")
-    single.add_argument("--axis", nargs=2, type=float, metavar=("X", "Z"))
-    single.add_argument("--images", type=Path, help="text file with one exact image name per line")
-    single.add_argument("--scale", type=float)
-    single.add_argument("--offset", nargs=3, type=float)
-    tiles = parser.add_argument_group("terrain output directory")
-    tiles.add_argument("--level", type=int, help="terrain LOD (default 0)")
-    tiles.add_argument("--camera-groups", type=Path, help="JSON object mapping slice names to image names")
+    parser.add_argument("--images", type=Path, help="one exact image name per line")
+    parser.add_argument("--scale", type=float, default=1.0)
+    parser.add_argument("--offset", nargs=3, type=float, default=(0, 0, 0))
     args = parser.parse_args()
     try:
-        if args.mesh.is_dir():
-            if any(x is not None for x in (args.axis, args.images, args.scale, args.offset)):
-                parser.error("Use the terrain manifest transform and --camera-groups for directories")
-            groups = json.loads(args.camera_groups.read_text(encoding="utf-8")) if args.camera_groups else None
-            run_tiles(args.scene, args.mesh, args.out, level=args.level or 0, side=args.side,
-                      groups=groups, max_image_size=args.max_image_size, backend=args.backend)
-        else:
-            if args.level is not None or args.camera_groups:
-                parser.error("--level and --camera-groups require a terrain directory")
-            names = args.images.read_text(encoding="utf-8").splitlines() if args.images else None
-            run(args.scene, args.mesh, args.out, side=args.side, axis=args.axis or (0, 1), names=names,
-                max_image_size=args.max_image_size, scale=1.0 if args.scale is None else args.scale,
-                offset=args.offset or (0, 0, 0), backend=args.backend)
+        names = args.images.read_text(encoding="utf-8").splitlines() if args.images else None
+        run(args.scene, args.mesh, args.out, resolution=args.resolution, names=names,
+            max_image_size=args.max_image_size, scale=args.scale, offset=args.offset,
+            backend=args.backend)
     except (ValueError, OSError, KeyError, RuntimeError, ImportError) as exc:
         parser.error(str(exc))
 

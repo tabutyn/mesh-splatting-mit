@@ -4,7 +4,7 @@ from functools import lru_cache
 from importlib.util import find_spec
 import os
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 import warnings
 
 import numpy as np
@@ -27,7 +27,10 @@ def cupy():
         if not os.environ.get("CUPY_CACHE_DIR"):
             # CuPy creates its cache on import, before the first kernel launch.
             try:
-                (Path.home() / ".cupy" / "kernel_cache").mkdir(parents=True, exist_ok=True)
+                cache = Path.home() / ".cupy" / "kernel_cache"
+                cache.mkdir(parents=True, exist_ok=True)
+                with TemporaryFile(dir=cache):
+                    pass
             except OSError:
                 os.environ["CUPY_CACHE_DIR"] = _kernel_cache().name
         with warnings.catch_warnings():
@@ -119,7 +122,7 @@ def rasterize(mesh, camera):
     return pixels.get(), faces.get(), weights.get()
 
 
-def _solve(rows, stride, samples, n, vertex_terms, terms, rhs):
+def _solve(rows, stride, samples, n, vertex_terms, terms, rhs, prior):
     """Jacobi PCG. All vector work and all three scalar recurrences stay on GPU."""
     cp = cupy()
     x = cp.empty_like(rhs)
@@ -128,7 +131,7 @@ def _solve(rows, stride, samples, n, vertex_terms, terms, rhs):
     stats = cp.zeros((4, 4), dtype=cp.float64)
     size = np.int32(n)
     init = (size, np.int32(vertex_terms), np.int32(terms))
-    _run("initialize", n, *init, rhs, x, direction, stats)
+    _run("initialize", n, *init, rhs, x, direction, stats, prior)
     # Each iteration uses one sparse A^T A product and three vector sweeps.
     for _ in range(64):
         _run("normal", samples, np.int32(samples), np.int32(stride), np.int32(len(rows)),
@@ -158,7 +161,8 @@ def _check_memory(cp, mesh, views, stride, columns, n):
                            "face or sample budget")
 
 
-def appearance(mesh, views, background, terms, resolution, max_samples):
+def appearance(mesh, views, background, terms, resolution, max_samples, *,
+               decoded=None, colors=None, progress=None):
     """Fit directional vertex colors and optional face grids, returning model and face SSE.
 
     The seed and sample sequence match the CPU solver. Float32 sparse products
@@ -169,10 +173,12 @@ def appearance(mesh, views, background, terms, resolution, max_samples):
         raise ValueError("Expected training views, 1 or 4 terms and texture size 0 or 2-64")
     if max_samples < len(views):
         raise ValueError("CUDA needs capacity for at least one sample per view")
-    for v in views:
-        if (v.image.shape != (v.camera.height, v.camera.width, 3)
-                or (v.mask is not None and v.mask.shape != v.image.shape[:2])):
-            raise ValueError(f"Invalid CUDA RGB image for {v.name}")
+    prior = np.uint64(0)
+    if colors is not None:
+        if (colors.shape != mesh.vertices.shape or not np.isfinite(colors).all()
+                or colors.min() < 0 or colors.max() > 1):
+            raise ValueError("Expected an RGB prior in [0, 1] for each vertex")
+        prior = _as_device(colors, cp.float32)
     limit = max(1, max_samples // len(views))
     stride = sum(min(limit, v.camera.width * v.camera.height) for v in views)
     nbase = len(mesh.vertices) * terms
@@ -190,7 +196,15 @@ def appearance(mesh, views, background, terms, resolution, max_samples):
     rhs = cp.zeros((n, 4), dtype=cp.float32)
     rng = np.random.default_rng(0)
     samples = 0
-    for view in views:
+    # A streaming caller supplies camera records up front for allocation and
+    # decodes only one image at a time. Verify dimensions before kernel access.
+    images = views if decoded is None else decoded
+    for record, view in zip(views, images, strict=True):
+        shape = (record.camera.height, record.camera.width)
+        if (view.name != record.name or view.image.shape != (*shape, 3)
+                or (view.camera.height, view.camera.width) != shape
+                or (view.mask is not None and view.mask.shape != shape)):
+            raise ValueError(f"Invalid CUDA RGB image for {view.name}")
         zbuf, pixels = scene.hits(view.camera, view.mask)
         if len(pixels) > limit:
             selected = np.sort(rng.choice(len(pixels), limit, replace=False))
@@ -199,17 +213,27 @@ def appearance(mesh, views, background, terms, resolution, max_samples):
         _run("assemble", len(pixels), np.int32(len(pixels)), np.int32(view.camera.width),
              scene.faces, scene.h, zbuf, pixels, scene.basis, image, np.int32(terms),
              np.int32(nbase), np.int32(resolution), np.int32(stride), np.int32(samples),
-             rows, target, face, rhs)
+             rows, target, face, rhs, prior)
+        if progress:
+            progress(view.name, len(pixels))
         samples += len(pixels)
         del zbuf, pixels, image
     del scene
     if not samples:
         raise ValueError("No mesh hits in training images. Check poses, scale and mesh alignment")
-    x = _solve(rows, stride, samples, n, nbase, terms, rhs)
+    x = _solve(rows, stride, samples, n, nbase, terms, rhs, prior)
     scores = cp.zeros(len(mesh.faces), dtype=cp.float32)
     _run("score", samples, np.int32(samples), np.int32(stride), np.int32(columns), rows,
          x, face, target, scores)
-    rgb = cp.ascontiguousarray(x[:, :3]).get()
+    del rows, target, face, rhs, prior
+    # Avoid an extra full-size GPU copy of the interleaved float4 solution.
+    # On WDDM the driver can also charge GPU allocations to host commit.
+    if stride * columns > 64_000_000:
+        cp.get_default_memory_pool().free_all_blocks()
+    rgb = np.empty((n, 3), dtype=np.float32)
+    for start in range(0, n, 1_000_000):
+        part = slice(start, start + 1_000_000)
+        cp.ascontiguousarray(x[part, :3]).get(out=rgb[part])
     model = Model(mesh, rgb[:nbase].reshape(-1, terms, 3),
                   rgb[nbase:].reshape(len(mesh.faces), resolution, resolution, 3), background)
     return model, scores.get()

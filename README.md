@@ -1,11 +1,10 @@
 # Mesh Splatting MIT
 
-Fit an opaque triangle mesh to calibrated photos, render new views, or convert
-aligned Gaussian surveys into textured terrain. Export an OBJ with its atlas
-or a self-contained GLB for a terrain scene. This independent
-[MIT-licensed](LICENSE) implementation runs on CPU with NumPy, SciPy and
-Pillow. Optional CUDA kernels accelerate geometry gradients, appearance
-fitting and photo fusion.
+Reconstruct an opaque triangle mesh from calibrated photos, fit view-dependent
+colors and render new views. Export an OBJ with its atlas or a self-contained
+GLB. This independent [MIT-licensed](LICENSE) implementation uses NumPy,
+SciPy, Pillow and scikit-image. Optional CUDA kernels accelerate multiview
+stereo, geometry gradients, appearance fitting and photo projection.
 
 ![Same held-out camera with vertex shading, residual face texture, and ray-traced target](docs/comparison.png)
 
@@ -38,6 +37,26 @@ The demo generates analytic sphere images with a separate ray tracer. It
 fits eight views, evaluates the ninth, and writes a side-by-side comparison,
 metrics, a model, and a textured mesh. No dataset download is needed.
 
+## Reconstruct from multiview photos
+
+The following example reconstructs a new mesh from the demo images. It uses
+all nine views and only needs the cameras, photos and sparse points created
+above. The test extra already includes the multiview dependencies.
+
+```sh
+python -m pip install -e ".[multiview]"
+meshsplat-depth runs/demo/scene --out runs/depths --max-side 96 --planes 48
+meshsplat-fuse runs/demo/scene runs/depths --out runs/fused --voxel-size 0.05
+meshsplat-bake runs/demo/scene runs/fused/mesh.npz --out runs/textured
+```
+
+Open `runs/textured/combined.glb` in a glTF viewer. For your own
+[COLMAP scene](#fit-your-own-scene), choose a voxel size in the units of
+the camera solve. Extend the survey at a similar spatial resolution and
+the triangle budget grows with observed surface area. There is no fixed
+face cap in multiview fusion. See the [multiview guide](docs/multiview.md)
+for settings, coverage metrics and the limits of reconstruction.
+
 ## NVIDIA acceleration
 
 With a compatible NVIDIA GPU and driver, install the CUDA extra in your
@@ -53,25 +72,22 @@ On a GeForce GTX 1080 the synthetic 8,192-triangle appearance benchmark
 took 0.108 s on CUDA and 4.297 s on CPU for the median warm fit. See
 [setup, benchmark scope and memory limits](docs/cuda.md) for details.
 
-## Convert a Gaussian survey into textured terrain
+## Fit view-dependent color to an entire survey
 
-Start with aligned, binary Gaussian PLYs in a Y-up frame and the corresponding
-calibrated photos. These sample bounds cover 1,024 × 512 world units with
-one grid sample per unit. Adapt the bounds, spacing and cuts to your survey.
+Given a mesh reconstructed from the camera set, stream the full image
+collection through a single CUDA appearance fit. Use a colored NPZ with
+`vertices`, `faces` and normalized RGB `colors` in the camera solve's world
+coordinates. The mesh provides a color prior where projections are sparse.
 
 ```sh
-meshsplat-terrain west.ply east.ply --bounds 0 -256 1024 256 --spacing 1 --cuts 512 --levels 4 --out runs/geometry
-meshsplat-bake data/scene runs/geometry --backend cuda --level 0 --side 4096 --out runs/textured
+meshsplat survey runs/demo/scene runs/fused/mesh.npz --out runs/directional
+meshsplat render runs/directional/model.npz runs/demo/scene --image orbit-09.png --backend cuda --out runs/view.png
 ```
 
-Open `runs/textured/combined.glb` for the entire site. Each slice also has
-a textured GLB, an OBJ with MTL and PNG, and a coverage image. Remove
-`--backend cuda` for CPU processing. Both modes stream the photographs.
-For a larger area, keep the grid spacing fixed and add slices as needed.
-Triangle counts then grow with the covered area. The grid stores one
-height per horizontal location, so caves and overhangs cannot be recovered.
-See [terrain conversion](docs/terrain.md) and [texture baking](docs/baking.md)
-for coordinate transforms, camera groups and detail levels.
+The default observation budget is ten samples per triangle, split between
+all cameras. Set `--max-samples` to change it. See `metrics.json` for the
+per-image sample counts. The portable mesh can also be [baked](docs/baking.md)
+directly from the calibrated photographs.
 
 ## Fit your own scene
 
@@ -101,7 +117,7 @@ meshsplat export runs/demo/model.npz --resolution 16 --out runs/baked.obj
   prefix. `--limit` takes the first N matching names in sorted order.
   `--holdout 4` then reserves images 4, 8, 12 and so on for evaluation.
   A precomputed camera solve or sparse cloud can include all views.
-- **Choose the seed.** Supply a triangulated OBJ or a terrain NPZ in the
+- **Choose the seed.** Supply a triangulated OBJ or mesh NPZ in the
   camera solve's world coordinates. Otherwise the initializer triangulates
   co-visible sparse points. When an export strips observations, it estimates
   visibility with a coarse depth buffer. Sparse data can produce holes,
@@ -144,7 +160,7 @@ The differentiable `fit` command targets individual scenes and patches. It
 holds the selected images in RAM and processes all soft fragments of a
 training view together. `--max-samples` bounds the number of sparse rows.
 Start with 8–16 views at 128–256 pixels on the long side. Use the separate
-terrain and photo baking commands for large aerial surveys.
+survey and photo baking commands for large image collections.
 
 [Research and method notes](docs/method.md) explain which ideas were adapted
 from MeshSplatting, CF-Splat, T²-Splat and Beyond Vertex Interpolation.

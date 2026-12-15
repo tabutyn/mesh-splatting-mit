@@ -25,8 +25,10 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: python -m pip install ".[test]"
       - run: python -m pytest -q
-      - run: meshsplat demo --width 96 --steps 2
-      - run: meshsplat-terrain --help
-      - run: meshsplat-bake --help
+      - run: meshsplat demo --width 96 --steps 2 --out runs/demo
+      - run: meshsplat survey --help
+      - run: meshsplat-depth runs/demo/scene --out runs/depths --max-side 96 --planes 48
+      - run: meshsplat-fuse runs/demo/scene runs/depths --out runs/fused --voxel-size 0.05
+      - run: meshsplat-bake runs/demo/scene runs/fused/mesh.npz --out runs/textured
       - name: Check installed kernel sources
-        run: python -c "from importlib.resources import files; assert all((files('meshsplat') / (name + '.cu')).is_file() for name in ('cuda', 'gpu_bake', 'gpu_geometry'))"
+        run: python -c "from importlib.resources import files; assert all((files('meshsplat') / (name + '.cu')).is_file() for name in ('cuda', 'gpu_bake', 'gpu_geometry', 'stereo'))"

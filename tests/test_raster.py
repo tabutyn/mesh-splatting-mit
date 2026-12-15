@@ -31,6 +31,28 @@ def test_behind_and_near_crossing():
     assert observations(m, camera, 4, 2)[2].shape == (0, 16)
 
 
+def test_camera_plane_crossings_rejected_outside_each_side(monkeypatch):
+    camera = Camera(8, 8, 4, 4, 4, 4, np.eye(3), np.zeros(3))
+    visible = np.array([[-0.4, -0.2, 1], [0.4, -0.2, 1], [0, 0.4, -0.1]])
+    right = np.array([[3, -1, 1], [3, 1, 1], [0.5, 0, -0.1]])
+    left = right * [-1, 1, 1]
+    mesh = Mesh(np.vstack((visible, right, left, right[:, [1, 0, 2]], left[:, [1, 0, 2]])),
+                np.arange(15).reshape(-1, 3))
+    expected = rasterize(Mesh(visible, [[0, 1, 2]]), camera)
+    inverted = []
+    original = np.linalg.inv
+
+    def record(triangles):
+        inverted.append(len(triangles))
+        return original(triangles)
+
+    monkeypatch.setattr(np.linalg, "inv", record)
+    actual = rasterize(mesh, camera)
+    assert inverted == [1]
+    for a, b in zip(actual, expected):
+        np.testing.assert_allclose(a, b)
+
+
 @pytest.mark.parametrize("overlap", [False, True])
 def test_soft_gradient_is_finite_difference_of_composited_loss(overlap):
     rng = np.random.default_rng(12)

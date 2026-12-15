@@ -79,6 +79,10 @@ def make_scene(root: Path, width=192):
         rows.append(f"{i} {w} {x} {y} {z} 0 0 4.4 1 {name}\n\n")
     (sparse / "images.txt").write_text("".join(rows), encoding="utf-8")
     mesh = _seed()
+    # A sparse sample supplies depth bounds for the independent stereo demo.
+    with (sparse / "points3D.txt").open("w", encoding="utf-8") as stream:
+        for i, (x, y, z) in enumerate(mesh.vertices[::4], start=1):
+            stream.write(f"{i} {x:.12g} {y:.12g} {z:.12g} 128 128 128 0\n")
     with (root / "seed.obj").open("w", encoding="utf-8") as stream:
         np.savetxt(stream, mesh.vertices, fmt="v %.12g %.12g %.12g")
         np.savetxt(stream, mesh.faces + 1, fmt="f %d %d %d")

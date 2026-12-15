@@ -39,6 +39,11 @@ extern "C" __global__ void raster(int count, const int3 *faces, const double3 *h
     int3 t = faces[f];
     double3 a = h[t.x], b = h[t.y], c = h[t.z];
     if (fmax(a.z,fmax(b.z,c.z)) < 1e-6) return;
+    // A triangle crossing the camera plane otherwise scans the whole image.
+    // Reject on homogeneous side planes before any perspective division.
+    if (fmax(a.x, fmax(b.x,c.x)) < 0. || fmax(a.y, fmax(b.y,c.y)) < 0. ||
+        fmin(a.x-width*a.z, fmin(b.x-width*b.z,c.x-width*c.z)) > 0. ||
+        fmin(a.y-height*a.z, fmin(b.y-height*b.z,c.y-height*c.z)) > 0.) return;
     int x0 = 0, y0 = 0, x1 = width, y1 = height;
     if (fmin(a.z,fmin(b.z,c.z)) >= 1e-6) {
         double ax=a.x/a.z, bx=b.x/b.z, cx=c.x/c.z;
@@ -102,7 +107,7 @@ extern "C" __global__ void assemble(int count, int width, const int3 *faces, con
                                     const Key *z, const long long *pixels, const float4 *basis,
                                     const float3 *image, int terms, int nbase, int res,
                                     int stride, int offset, Entry *rows, float3 *target,
-                                    int *face, float4 *rhs) {
+                                    int *face, float4 *rhs, const float3 *prior) {
     int i = idx();
     if (i >= count) return;
     int pixel = pixels[i], f = int(~unsigned(z[pixel]));
@@ -112,8 +117,17 @@ extern "C" __global__ void assemble(int count, int width, const int3 *faces, con
     float3 t = image[pixel];
     target[row] = t;
     face[row] = f;
-    // The prior is mid-gray at every vertex, with zero residual and direction.
+    // Linearize around the input surface color, or neutral gray for bare geometry.
     float3 r = make_float3(t.x-0.5f, t.y-0.5f, t.z-0.5f);
+    if (prior) {
+        r = t;
+        #pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            float3 color = prior[j == 0 ? tri.x : j == 1 ? tri.y : tri.z];
+            float w = j == 0 ? b.x : j == 1 ? b.y : b.z;
+            r.x -= w*color.x; r.y -= w*color.y; r.z -= w*color.z;
+        }
+    }
     #pragma unroll
     for (int k = 0; k < 3; k++) {
         int v = (k==0 ? tri.x : k==1 ? tri.y : tri.z);
@@ -197,12 +211,14 @@ __device__ float3 product(float4 a, float4 b) {
 }
 
 extern "C" __global__ void initialize(int n, int nbase, int terms, float4 *r, float4 *x,
-                                       float4 *direction, double4 *stats) {
+                                       float4 *direction, double4 *stats, const float3 *colors) {
     int i = idx();
     float3 dot = make_float3(0,0,0);
     if (i < n) {
-        float prior = (i<nbase && i%terms==0) ? 0.5f : 0.f;
-        x[i] = make_float4(prior, prior, prior, 0);
+        float3 prior = make_float3(0,0,0);
+        if (i<nbase && i%terms==0)
+            prior = colors ? colors[i/terms] : make_float3(0.5f,0.5f,0.5f);
+        x[i] = make_float4(prior.x, prior.y, prior.z, 0);
         float4 v = r[i];
         // Keep the inverse diagonal in the fourth lane throughout PCG.
         v.w = 1.f/(v.w + penalty(i,nbase,terms));

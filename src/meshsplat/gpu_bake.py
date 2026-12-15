@@ -1,11 +1,11 @@
-"""GPU visibility and photo fusion for UV-mapped terrain."""
+"""Device-resident surface samples with per-view triangle visibility."""
 
 from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
 
-from .cuda import cupy
+from .cuda import _Scene, cupy
 
 
 @lru_cache(maxsize=1)
@@ -13,31 +13,14 @@ def _module():
     return cupy().RawModule(code=Path(__file__).with_suffix(".cu").read_text(encoding="utf-8"))
 
 
-def _camera(samples, camera, pitch):
-    """Cull 64x64 tiles before uploading this camera. Match the CUDA Camera struct."""
-    c = camera
-    center = c.center.astype(np.float32)
-    p = c.intrinsics @ c.rotation
-    planes = np.array([p[0], p[1], c.width * p[2] - p[0],
-                       c.height * p[2] - p[1]], dtype=np.float32)
-    reach = (samples.centers - center) @ planes.T + samples.half_size @ np.abs(planes.T)
-    ranges = np.ascontiguousarray(samples.ranges[(reach >= 0).all(axis=1)], dtype=np.int32)
-    cell = max(1, c.width // 320)
-    rows, cols = (c.height + cell - 1) // cell, (c.width + cell - 1) // cell
-    params = np.empty(19, dtype=np.float32)
-    params[:5].view(np.int32)[:] = c.width, c.height, cell, cols, rows
-    params[5:7] = pitch, min(c.fx, c.fy)
-    params[7:10] = center
-    params[10:] = p.ravel()
-    return ranges, params, rows * cols
-
-
-def integrate_views(samples, views, pitch, progress=None):
-    """Stream each photo once, retaining all per-texel state on the device."""
+def integrate_views(mesh, samples, views, pitch, progress=None):
+    """Stream each photo once. Keep indexed geometry and fused colors on device."""
     cp = cupy()
-    project = _module().get_function("project_depth")
     fuse = _module().get_function("fuse_color")
+    scene = _Scene(mesh)
     n = len(samples.points)
+    if n >= 2**31 // 3:
+        raise ValueError("Too many texture samples for CUDA indexing")
     points, normals, base = (cp.asarray(arr, dtype=cp.float32, order="C")
                              for arr in (samples.points, samples.normals, samples.colors))
     accum = cp.zeros_like(base)
@@ -51,19 +34,19 @@ def integrate_views(samples, views, pitch, progress=None):
         if (view.image.shape != (*shape, 3) or cam.width * cam.height >= 2**31 // 3
                 or (view.mask is not None and view.mask.shape != shape)):
             raise ValueError(f"Invalid dimensions for camera {view.name}")
-        tiles, params, cells = _camera(samples, cam, pitch)
+        # Rasterize even masked surfaces because they still occlude other faces.
+        zbuf, pixels = scene.hits(cam)
         hits = 0
-        if len(tiles):
-            grid, block = (len(tiles),), (256,)
-            ranges, cfg = cp.asarray(tiles), cp.asarray(params)
-            depth = cp.full(cells, cp.inf, dtype=cp.float32)
-            project(grid, block, (cfg, ranges, points, depth))
+        if len(pixels):
+            p = cam.intrinsics @ cam.rotation
+            cfg = cp.asarray(np.r_[pitch, min(cam.fx, cam.fy), cam.center, p.ravel()], dtype=cp.float32)
             image = cp.asarray(view.image, dtype=cp.float32, order="C")
             mask = (cp.asarray(view.mask, dtype=cp.uint8, order="C")
                     if view.mask is not None else np.uint64(0))
             accepted.fill(0)
-            fuse(grid, block, (cfg, ranges, points, normals, base, depth, image, mask,
-                               accum, weights, count, accepted))
+            fuse(((n + 255) // 256,), (256,), (
+                np.int32(n), np.int32(cam.width), np.int32(cam.height), cfg,
+                points, normals, base, zbuf, image, mask, accum, weights, count, accepted))
             hits = int(accepted.item())
             used += int(hits > 0)
         if progress:

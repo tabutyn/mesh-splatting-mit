@@ -57,8 +57,14 @@ def shade(model: Model, face, bary, camera=None):
     return rgb.clip(0, 1)
 
 
-def render(model: Model, camera: Camera):
-    pixel, face, bary = rasterize(model.mesh, camera)
+def render(model: Model, camera: Camera, *, backend="cpu"):
+    if backend == "cuda":
+        from .cuda import rasterize as visibility
+    elif backend == "cpu":
+        visibility = rasterize
+    else:
+        raise ValueError("Backend must be 'cpu' or 'cuda'")
+    pixel, face, bary = visibility(model.mesh, camera)
     image = np.broadcast_to(model.background, (camera.width * camera.height, 3)).copy()
     image[pixel] = shade(model, face, bary, camera)
     return image.reshape(camera.height, camera.width, 3)

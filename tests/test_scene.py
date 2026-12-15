@@ -74,7 +74,7 @@ def test_reject_distortion_and_escaped_image(tmp_path):
         read_scene(tmp_path)
 
 
-def test_fit_from_terrain_geometry(tmp_path):
+def test_fit_from_colored_mesh(tmp_path):
     _fixture(tmp_path, False)
     seed = tmp_path / "tile.npz"
     np.savez(seed, vertices=[[-0.6, -0.5, 0], [0.6, -0.5, 0], [0, 0.5, 0]],

@@ -16,7 +16,8 @@ reference project or its submodules.
 
 Runtime dependencies are installed separately. See the upstream notices for
 [NumPy](https://numpy.org/doc/stable/license.html),
-[SciPy](https://github.com/scipy/scipy/blob/main/LICENSE.txt) and
+[SciPy](https://github.com/scipy/scipy/blob/main/LICENSE.txt),
+[scikit-image](https://github.com/scikit-image/scikit-image/blob/main/LICENSE.txt) for multiview fusion and
 [Pillow](https://pillow.readthedocs.io/en/stable/about.html#license).
 Binary distributions may include other components with their own notices.
 Check the exact distributions before redistributing them.

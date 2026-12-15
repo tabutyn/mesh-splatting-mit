@@ -56,10 +56,10 @@ def test_gpu_atlas_fusion_matches_masked_bilinear_cpu():
                         [shift, 0, 2])
         views.append(View(str(i), camera, rgb * (1 - i * 0.1), None if i == 1 else x > 30))
     base = np.full((4, 3), 0.2)
-    a, cov, stats = bake(mesh, base, views, side=196)
-    b, actual, gpu_stats = bake(mesh, base, iter(views), side=196, backend="cuda")
+    a, cov, stats = bake(mesh, base, views, resolution=48)
+    b, actual, gpu_stats = bake(mesh, base, iter(views), resolution=48, backend="cuda")
     assert stats["contributing_cameras"] == gpu_stats["contributing_cameras"] == 3
     assert gpu_stats["accepted_samples"] == pytest.approx(stats["accepted_samples"], rel=0.0005)
-    assert (actual == cov).mean() > 0.999
-    diff = np.abs(np.asarray(a.texture, dtype=float) - np.asarray(b.texture, dtype=float))
+    assert (np.asarray(actual[0]) == np.asarray(cov[0])).mean() > 0.999
+    diff = np.abs(np.asarray(a.textures[0], dtype=float) - np.asarray(b.textures[0], dtype=float))
     assert diff.mean() < 0.05
