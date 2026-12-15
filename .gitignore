@@ -14,5 +14,9 @@ data/
 *.mtl
 *.npz
 *.sog
+*.mvm
+*.npy
+geometry-*.bin
+photo-*.bin
 .env
 .env.*

@@ -1,4 +1,5 @@
 from io import BytesIO
+import hashlib
 import json
 import struct
 
@@ -7,7 +8,7 @@ from PIL import Image
 import pytest
 
 from meshsplat import Camera, Mesh, View
-from meshsplat.bake import _chart_indices, _lattice, bake, run
+from meshsplat.bake import _chart_indices, _lattice, bake, mesh_fingerprint, run
 from meshsplat.bake_export import pages
 
 
@@ -21,6 +22,51 @@ def _square():
 
 def _image(color):
     return np.full((64, 64, 3), color, dtype=np.float32)
+
+
+def test_source_geometry_digest_is_canonical_and_order_sensitive():
+    mesh, _ = _square()
+    v, f = mesh.vertices, mesh.faces
+    expected = hashlib.sha256(b"meshsplat-source-mesh-v1\0" + struct.pack("<QQ", 4, 2)
+                              + v.astype("<f8").tobytes() + f.astype("<u8").tobytes()).hexdigest()
+    assert mesh_fingerprint(v, f) == expected
+    assert mesh_fingerprint(np.asfortranarray(v.astype(">f4")), f.astype(">i4")) == expected
+    assert mesh_fingerprint(v, f[::-1]) != expected
+    assert mesh_fingerprint(v, f[:, ::-1]) != expected
+    assert mesh_fingerprint(v + 1e-6, f) != expected
+    with pytest.raises(ValueError, match="integer"):
+        mesh_fingerprint(v, f.astype(float))
+    with pytest.raises(ValueError, match="outside"):
+        mesh_fingerprint(v, f - 1)
+    with pytest.raises(ValueError, match="finite"):
+        mesh_fingerprint(v * np.nan, f)
+
+
+def test_web_export_checks_source_order_and_accepts_legacy_metadata(tmp_path, monkeypatch, capsys):
+    from meshsplat.webmesh import main
+
+    mesh, _ = _square()
+    source, meta = tmp_path/"source.npz", tmp_path/"bake.json"
+    destination = tmp_path/"asset.mvm"
+    info = dict(vertices=4, triangles=2, scale=2., offset=[3., 1., 2.], pages=[[12, 6]],
+                resolution=4, sourceMeshSha256=mesh_fingerprint(mesh.vertices, mesh.faces))
+    Image.new("RGB", (12, 6), "red").save(tmp_path/"albedo.png")
+    meta.write_text(json.dumps(info))
+    monkeypatch.setattr("sys.argv", ["meshsplat-webmesh", str(source), str(tmp_path),
+                                    "--out", str(destination)])
+    np.savez(source, vertices=mesh.vertices, faces=mesh.faces[::-1])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 2 and "face order" in capsys.readouterr().err
+    assert not destination.exists()
+    np.savez(source, vertices=mesh.vertices.astype("f"), faces=mesh.faces.astype("i4"))
+    main()
+    encoded = destination.read_bytes()
+    destination.unlink()
+    del info["sourceMeshSha256"]
+    meta.write_text(json.dumps(info))
+    main()
+    assert destination.read_bytes() == encoded
 
 
 def test_masked_wall_retains_prior_outside_observations():
@@ -39,6 +85,14 @@ def test_masked_wall_retains_prior_outside_observations():
     view.mask[:] = False
     with pytest.raises(ValueError, match="No valid"):
         bake(mesh, prior, [view])
+
+
+def test_bake_coverage_counts_frames_even_at_a_shared_optical_center():
+    mesh, camera = _square()
+    views = [View(name, camera, _image([.3, .4, .5])) for name in ("first", "repeat")]
+    _, _, stats = bake(mesh, np.zeros_like(mesh.vertices), views)
+    assert stats["contributing_cameras"] == 2
+    assert stats["photo_coverage"] == stats["multiview_coverage"] == 1.
 
 
 @pytest.mark.parametrize("resolution", [2, 3, 4, 7])
@@ -120,7 +174,10 @@ def test_obj_and_glb_roundtrip(tmp_path):
             assert image.getpixel((int(u*image.width), int(v*image.height))) == (36, 77, 192)
     assert "map_Kd albedo.png" in (out / "mesh.mtl").read_text()
     assert "f 1/1 3/2 2/3" in (out / "mesh.obj").read_text()
-    assert json.loads((out / "bake.json").read_text())["photo_coverage"] == 1
+    metadata = json.loads((out / "bake.json").read_text())
+    assert metadata["photo_coverage"] == 1
+    assert metadata["sourceMeshSha256"] == mesh_fingerprint(mesh.vertices, mesh.faces)
+    assert metadata["sourceMeshSha256"] != mesh_fingerprint(surface.mesh.vertices, surface.mesh.faces)
     with pytest.raises(ValueError, match="must be empty"):
         run(tmp_path, path, out)
 

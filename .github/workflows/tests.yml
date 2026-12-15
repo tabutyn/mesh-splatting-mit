@@ -25,10 +25,25 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: python -m pip install ".[test]"
       - run: python -m pytest -q
-      - run: meshsplat demo --width 96 --steps 2 --out runs/demo
+      - run: meshsplat demo --width 384 --steps 0 --out runs/demo
       - run: meshsplat survey --help
       - run: meshsplat-depth runs/demo/scene --out runs/depths --max-side 96 --planes 48
       - run: meshsplat-fuse runs/demo/scene runs/depths --out runs/fused --voxel-size 0.05
       - run: meshsplat-bake runs/demo/scene runs/fused/mesh.npz --out runs/textured
+      - run: meshsplat-webmesh runs/fused/mesh.npz runs/textured --predict --out runs/scene.mvm
+      - run: python -c "from meshsplat.lod import read_base; assert len(read_base('runs/scene.mvm').faces)"
+      - run: meshsplat-support --help
+      - run: meshsplat-complete --help
+      - run: meshsplat-lod encode runs/scene.mvm runs/demo/scene runs/depths --target 512 --out runs/detail
+      - run: meshsplat-photos fit runs/scene.mvm runs/demo/scene --resolution 16 --out runs/samples
+      - run: meshsplat-photos pack runs/scene.mvm runs/detail/manifest.json runs/samples --out runs/stream
+      - run: meshsplat-photos verify runs/stream/manifest.json
+      - run: meshsplat-lod verify runs/scene.mvm runs/stream/manifest.json
+      - name: Check both measured levels and image delivery
+        run: >-
+          python -c "import json, pathlib;
+          m = json.loads(pathlib.Path('runs/stream/manifest.json').read_text());
+          assert any(len(t['levels']) == 2 and t['levels'][1]['movedEdges'] > 0 and
+          'texture' in t['levels'][1] for t in m['tiles'])"
       - name: Check installed kernel sources
-        run: python -c "from importlib.resources import files; assert all((files('meshsplat') / (name + '.cu')).is_file() for name in ('cuda', 'gpu_bake', 'gpu_geometry', 'stereo'))"
+        run: python -c "from importlib.resources import files; assert all((files('meshsplat') / (name + '.cu')).is_file() for name in ('cuda', 'gpu_bake', 'gpu_geometry', 'stereo', 'detail'))"

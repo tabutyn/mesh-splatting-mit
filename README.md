@@ -57,6 +57,30 @@ the triangle budget grows with observed surface area. There is no fixed
 face cap in multiview fusion. See the [multiview guide](docs/multiview.md)
 for settings, coverage metrics and the limits of reconstruction.
 
+For a browser viewer, the [mesh encoder](docs/baking.md#compact-browser-delivery)
+packs the same triangles with indexed 16-bit positions, gzip and WebP
+textures. Use `--predict` for MVM2, which applies lossless prediction to
+the quantized geometry before gzip. The default MVM1 layout supports
+older readers. Both report position error, face collapse from rounding
+and the size of each page. Use the GLB for standard glTF tools.
+
+After fusion, [check the mesh against independent depth maps and landmarks](docs/support.md)
+to filter weakly supported backgrounds and disconnected fragments. For
+difficult gaps, [compare stereo pairs across missing rays](docs/completion.md)
+before baking. For close-range views, [MVD1 streaming](docs/lod.md) adds
+two levels of measured edge displacement in independently downloadable
+patches. Optional [photo tiles](docs/photos.md) provide sharper image
+samples where the source photographs support them. The
+[streaming example](docs/streaming.md) decodes a nearby patch over HTTPS
+and can stop after the first refinement. The same reader also accepts a
+custom object store or in-memory transport. A [JavaScript reader](web/stream.mjs)
+in the source tree loads authenticated base segments and the same
+refinements using standard browser APIs. See the [worker example](docs/streaming.md#browser-worker).
+To try both levels on a generated scene, follow the
+[end-to-end example](docs/lod.md#try-both-levels-without-a-dataset).
+The [camera selection example](docs/lod.md#choose-detail-from-a-perspective-camera)
+limits nearby triangle and texture residency as the camera moves.
+
 ## NVIDIA acceleration
 
 With a compatible NVIDIA GPU and driver, install the CUDA extra in your

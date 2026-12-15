@@ -3,8 +3,10 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+import hashlib
 import json
 from pathlib import Path
+import struct
 import time
 
 import numpy as np
@@ -14,6 +16,27 @@ from .bake_export import Surface, asset_name, export_obj, pages, save_glb
 from .colmap import read_scene, read_view
 from .core import Mesh
 from .raster import rasterize
+
+
+def mesh_fingerprint(vertices, faces):
+    """Bind the chart order to the source XYZ and indices before export."""
+    vertices, faces = np.asarray(vertices), np.asarray(faces)
+    if (vertices.ndim != 2 or vertices.shape[1] != 3 or not len(vertices)
+            or vertices.dtype.kind not in "fiu" or faces.ndim != 2
+            or faces.shape[1] != 3 or not len(faces) or faces.dtype.kind not in "iu"):
+        raise ValueError("Expected numeric XYZ positions and integer triangle indices")
+    if faces.min() < 0 or faces.max() >= len(vertices):
+        raise ValueError("Triangle index outside the source mesh")
+    digest = hashlib.sha256(b"meshsplat-source-mesh-v1\0")
+    digest.update(struct.pack("<QQ", len(vertices), len(faces)))
+    for values, dtype in ((vertices, "<f8"), (faces, "<u8")):
+        for start in range(0, len(values), 65536):
+            block = values[start:start+65536]
+            canonical = np.ascontiguousarray(block, dtype=dtype)
+            if canonical.dtype.kind == "f" and not np.isfinite(canonical).all():
+                raise ValueError("Expected finite source positions")
+            digest.update(canonical)
+    return digest.hexdigest()
 
 
 @dataclass
@@ -246,7 +269,10 @@ def bake(mesh, colors, views, *, resolution=4, progress=None, backend="cpu"):
 
 def _load(path):
     with np.load(path, allow_pickle=False) as data:
-        return Mesh(data["vertices"], data["faces"]), data["colors"]
+        vertices, faces = data["vertices"], data["faces"]
+        if vertices.dtype.kind not in "fiu" or faces.dtype.kind not in "iu":
+            raise ValueError("Expected numeric XYZ positions and integer triangle indices")
+        return Mesh(vertices, faces), data["colors"]
 
 
 def _views(scene, frames, size):
@@ -279,6 +305,7 @@ def run(scene, source, out, *, resolution=4, names=None, scale=1.0,
         if len(frames) != len(names):
             raise ValueError("One or more requested cameras were not found")
     mesh, colors = _load(source)
+    fingerprint = mesh_fingerprint(mesh.vertices, mesh.faces)
 
     def progress(n, hits):
         if n % 25 == 0 or n == len(frames):
@@ -295,6 +322,7 @@ def run(scene, source, out, *, resolution=4, names=None, scale=1.0,
     save_glb(surface, out / "combined.glb")
     export_obj(surface, out / "mesh.obj")
     stats.update(vertices=len(mesh.vertices), triangles=len(mesh.faces), scale=float(scale),
+                 sourceMeshSha256=fingerprint,
                  offset=list(offset), elapsed_seconds=time.perf_counter() - start)
     (out / "bake.json").write_text(json.dumps(stats, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(stats), flush=True)

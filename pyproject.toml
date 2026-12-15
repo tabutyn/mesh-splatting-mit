@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mesh-splatting-mit"
-version = "0.2.0"
+version = "0.3.0"
 description = "Differentiable triangle splatting for opaque mesh reconstruction on CPU and CUDA"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -31,7 +31,12 @@ meshsplat = ["*.cu"]
 meshsplat = "meshsplat.cli:main"
 meshsplat-depth = "meshsplat.multiview:main"
 meshsplat-fuse = "meshsplat.fusion:main"
+meshsplat-support = "meshsplat.support:main"
 meshsplat-bake = "meshsplat.bake:main"
+meshsplat-complete = "meshsplat.completion:main"
+meshsplat-lod = "meshsplat.lod:main"
+meshsplat-photos = "meshsplat.photos:main"
+meshsplat-webmesh = "meshsplat.webmesh:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

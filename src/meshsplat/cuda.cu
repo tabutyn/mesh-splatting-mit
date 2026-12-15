@@ -65,7 +65,9 @@ extern "C" __global__ void raster(int count, const int3 *faces, const double3 *h
         double3 p = make_double3(x+0.5,y+0.5,1);
         double u = dot3(e0,p)*s, v = dot3(e1,p)*s, q = dot3(e2,p)*s;
         double iz = u + v + q;
-        if (fmin(u,fmin(v,q)) >= -1e-12 && iz > 0 && iz <= 1e6) {
+        // These are inverse-depth weights. Bound round-off in normalized
+        // barycentric units so shared edges survive a change of world scale.
+        if (fmin(u,fmin(v,q)) >= -1e-12 - 1e-9*iz && iz > 0 && iz <= 1e6) {
             Key key = (Key(__float_as_uint(float(iz))) << 32) | ~unsigned(f);
             atomicMax(&z[pixel], key);
         }

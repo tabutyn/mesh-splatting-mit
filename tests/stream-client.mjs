@@ -1,0 +1,242 @@
+// Cross-check the browser library with data produced by Python, without a server.
+import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
+import {createHash} from 'node:crypto';
+import {join} from 'node:path';
+import {readBase, readIndex, openDetail, httpsRanges} from '../web/stream.mjs';
+import {parsePatch,refinePatch} from '../web/multiview-refinement-codec.mjs';
+
+const dir = process.argv[2];
+const expected = JSON.parse(await readFile(join(dir,'expected.json'),'utf8'));
+const bytes = await readFile(join(dir,'scene.mvm'));
+const sha = buffer => createHash('sha256').update(new Uint8Array(buffer)).digest('hex');
+
+async function bounded(task) {
+  let timer;
+  const timeout=new Promise((_,reject)=>{
+    timer=setTimeout(()=>reject(new Error('Operation stalled')),1500);
+  });
+  try {return await Promise.race([task,timeout]);}
+  finally {clearTimeout(timer);}
+}
+
+function split(bytes, chunk=67) {
+  let offset=0;
+  return new ReadableStream({
+    pull(controller) {
+      if(offset>=bytes.length) return controller.close();
+      controller.enqueue(bytes.subarray(offset,offset+chunk));
+      offset+=chunk;
+    },
+  });
+}
+async function base(input, chunk) {
+  const pages=[];
+  let source,header;
+  for await(const item of readBase(split(input,chunk),expected.transfer)) {
+    if(item.type==='header') header=item.header;
+    if(item.type==='geometry') source=item.source;
+    if(item.type==='page') pages.push(sha(item.bytes));
+  }
+  assert.deepEqual(pages,expected.transfer.segments.slice(2).map(p=>p.sha256));
+  assert.equal(sha(source),expected.indexed);
+  return {header,source};
+}
+async function consume(body,meta,options) {
+  for await (const item of readBase(body,meta,options)) assert(item.type);
+}
+const {header,source}=await base(bytes,expected.chunk);
+await assert.rejects(base(bytes.subarray(0,-1),8192),/Truncated/);
+await assert.rejects(base(Buffer.concat([bytes,Buffer.from([0])]),8192),/Trailing/);
+const broken=Buffer.from(bytes);
+broken[broken.length-1]^=1;
+await assert.rejects(base(broken,8192),/Corrupt/);
+// Empty chunks can occur at the beginning or end of a valid byte stream.
+await consume(new ReadableStream({start(c) {
+  c.enqueue(new Uint8Array()); c.enqueue(bytes); c.enqueue(new Uint8Array()); c.close();
+}}),expected.transfer);
+await assert.rejects(consume(split(bytes),expected.transfer,{maxPagePixels:1}),/page layout/);
+await assert.rejects(consume(split(bytes),expected.transfer,{maxGeometryBytes:16}),/segment|geometry/);
+// Even an authenticated but incorrectly indexed image is not safe to upload.
+const damaged=Buffer.from(bytes), meta=structuredClone(expected.transfer);
+const pageAt=meta.segments[0].bytes+meta.segments[1].bytes;
+damaged.fill(0,pageAt,pageAt+12);
+meta.segments[2].sha256=sha(damaged.subarray(pageAt,pageAt+meta.segments[2].bytes));
+meta.sha256=sha(damaged);
+await assert.rejects(consume(split(damaged),meta),/WebP/);
+const badGzip=Buffer.from(bytes), gzipMeta=structuredClone(expected.transfer);
+badGzip[pageAt-1]^=1;
+gzipMeta.segments[1].sha256=sha(badGzip.subarray(gzipMeta.segments[0].bytes,pageAt));
+gzipMeta.sha256=sha(badGzip);
+await assert.rejects(consume(split(badGzip),gzipMeta),/gzip/);
+
+// An abort must work during a body read or a pause after a yield, even if
+// the source's cancel method never resolves.
+for(const phase of ['early','abort','paused','index','invalid']) {
+  const stop=new AbortController();
+  let cancelled=0;
+  const body=new ReadableStream({
+    start(c){if(phase==='early'||phase==='paused')c.enqueue(bytes);},
+    cancel(){cancelled++;return new Promise(()=>{});},
+  });
+  const options={signal:stop.signal};
+  if(phase==='early'||phase==='paused') {
+    const it=readBase(body,expected.transfer,options);
+    assert.equal((await it.next()).value.type,'header');
+    if(phase==='early')await bounded(it.return());
+    else {
+      stop.abort();
+      assert.equal(body.locked,false);
+      await assert.rejects(bounded(it.next()),{name:'AbortError'});
+    }
+  } else if(phase==='invalid'){
+    await assert.rejects(bounded(consume(body,null)),/descriptor/);
+  } else {
+    const job=phase==='index'?readIndex(body,expected.manifest,options):
+      readBase(body,expected.transfer,options).next();
+    await Promise.resolve();
+    stop.abort();
+    await assert.rejects(bounded(job),{name:'AbortError'});
+  }
+  assert.equal(body.locked,false);
+  assert.equal(cancelled,1);
+}
+
+const raw=await readFile(join(dir,'manifest.json'));
+const index=await readIndex(split(raw),expected.manifest);
+assert.equal(index.baseSha256,sha(bytes));
+await assert.rejects(readIndex(split(raw),{...expected.manifest,sha256:'0'.repeat(64)}),/Corrupt/);
+const calls=[];
+let corrupt=false;
+const read=async(name,start,count,total)=>{
+  calls.push([name,start,count]);
+  const file=await readFile(join(dir,name));
+  assert.equal(file.length,total);
+  const part=file.subarray(start,start+count);
+  if(corrupt) part[0]^=1;
+  return part;
+};
+const open=idx=>openDetail(header,source,expected.transfer,idx,read);
+assert.throws(()=>open({...index,baseSha256:'0'.repeat(64)}),/does not match/);
+assert.throws(()=>openDetail(header,source.slice(0),expected.transfer,index,read),/does not match/);
+const partial=readBase(split(bytes,4096),expected.transfer);
+const earlyHeader=(await partial.next()).value.header;
+const earlyGeometry=(await partial.next()).value.source;
+assert.throws(()=>openDetail(earlyHeader,earlyGeometry,expected.transfer,index,read),/does not match/);
+await partial.return();
+for(const change of [
+  m=>m.tiles.pop(),
+  m=>m.tiles[expected.id].levels[0].guardedEdges=1e8,
+  m=>m.tiles[expected.id].levels[0].texture.width=0,
+  m=>m.tiles[expected.id].levels[0].texture.bundle=0,
+  m=>m.tiles[expected.id].levels[0].offset++,
+  m=>m.bundles[0].url='../geometry.bin',
+  m=>m.bundles[0].bytes++,
+]) {
+  const other=structuredClone(index);
+  change(other);
+  assert.throws(()=>open(other));
+}
+assert.equal(calls.length,0);
+const client=open(index);
+const progress=client.refinements(expected.id);
+assert.equal(calls.length,0);
+for(const item of expected.levels) {
+  const {value:patch,done}=await progress.next();
+  assert(!done);
+  assert.equal(calls.length,patch.level);
+  assert.equal(sha(patch.position.buffer),item.normalized);
+  assert.equal(sha(patch.parents.buffer),item.parents);
+  assert.equal(sha(patch.uv.buffer),item.uv);
+  assert.equal(sha(patch.detailUv.buffer),item.detail);
+  assert.equal(patch.fallbackUv ? sha(patch.fallbackUv.buffer) : null,item.fallback);
+}
+assert((await progress.next()).done);
+assert.equal(await client.photo(expected.id,0),null);
+for(const level of [1,2]) {
+  const atlas=await client.photo(expected.id,level);
+  const spec=index.tiles[expected.id].levels[level-1].texture;
+  assert.equal(sha(atlas.bytes),spec.sha256);
+  for(const field of ['width','height','resolution'])assert.equal(atlas[field],spec[field]);
+}
+const wrongImage=structuredClone(index);
+for(const level of wrongImage.tiles[expected.id].levels) {
+  level.texture.width+=level.texture.resolution+2;
+}
+await assert.rejects(open(wrongImage).photo(expected.id,1),/WebP/);
+const wrongBounds=structuredClone(index);
+wrongBounds.tiles[expected.id].bounds=[0,0,0,0,0,0];
+await assert.rejects(open(wrongBounds).refinements(expected.id).next(),/bounds/);
+const wrongCount=structuredClone(index);
+const firstRecord=wrongCount.tiles[expected.id].levels[0];
+firstRecord.movedEdges=firstRecord.movedEdges ? firstRecord.movedEdges-1 : 1;
+await assert.rejects(open(wrongCount).refinements(expected.id).next(),/count|residual/);
+const stalled=openDetail(header,source,expected.transfer,index,()=>new Promise(()=>{}));
+const cancelRange=new AbortController();
+const range=stalled.refinements(expected.id,{signal:cancelRange.signal}).next();
+cancelRange.abort();
+await assert.rejects(bounded(range),{name:'AbortError'});
+
+const thin=expected.unsafe;
+let thinHeader,thinSource;
+for await (const item of readBase(split(await readFile(join(dir,'thin.mvm'))),thin.transfer)) {
+  if(item.type==='header')thinHeader=item.header;
+  if(item.type==='geometry')thinSource=item.source;
+}
+const unsafe=openDetail(thinHeader,thinSource,thin.transfer,thin.index,read);
+await assert.rejects(unsafe.refinements(0).next(),/inverted child/);
+assert.throws(()=>refinePatch({
+  xyz:new Float64Array([0,0,0,1,0,0,.5,0,0,0,1,0]),
+  corners:new Uint32Array([0,1,2,1,0,3]), charts:new Uint32Array([0,1]),
+  bary:new Uint8Array([0,4,32,0,4,32]),
+},new Int8Array([1]),.001,4),/unusable/);
+
+// Cover the two optional integer codings independently of the encoder's
+// choice of the smallest compressed representation on a particular host.
+const sparseTile={id:1,baseTriangles:8,levels:[
+  {triangles:28,edges:10,movedEdges:1,indices:'runs',coding:'gaps'},
+]};
+const sparse=Buffer.alloc(32);
+sparse.write('MVD1');
+[1,1,8,10,2].forEach((n,i)=>sparse.writeUInt32LE(n,4+4*i));
+sparse.set([2,7,1,0,0,0,4,255],24);
+const sparseResult=parsePatch(sparse,sparseTile,1,10);
+assert.deepEqual([...sparseResult.faces],[2,3,4,5,6,7,8,9]);
+assert.deepEqual([...sparseResult.residuals],[0,0,0,0,-1,0,0,0,0,0]);
+sparse[30]=10;
+assert.throws(()=>parsePatch(sparse,sparseTile,1,10),/ordinal/);
+const stop=new AbortController();
+const pending=client.refinements(expected.id,{signal:stop.signal});
+await pending.next();
+const before=calls.length;
+stop.abort();
+await assert.rejects(pending.next(),{name:'AbortError'});
+assert.equal(calls.length,before);
+corrupt=true;
+await assert.rejects(client.refinements(expected.id).next(),/Corrupt/);
+assert.throws(()=>httpsRanges('http://example.org/model.json'),/HTTPS/);
+await assert.rejects(httpsRanges('https://example.org/model.json')('../a',0,1,2),/range/);
+const network=httpsRanges('https://example.org/item/model.json');
+const realFetch=globalThis.fetch;
+try {
+  const request=(status,range,count=4)=>async(url,opts)=>{
+    assert.equal(url.href,'https://example.org/item/layer.bin');
+    assert.equal(opts.headers.Range,'bytes=11-14');
+    return new Response(new Uint8Array(count), {status,headers:{'Content-Range':range}});
+  };
+  globalThis.fetch=request(206,'bytes 11-14/16');
+  assert.equal((await network('layer.bin',11,4,16)).byteLength,4);
+  globalThis.fetch=request(200,'bytes 11-14/16');
+  await assert.rejects(network('layer.bin',11,4,16),/206/);
+  globalThis.fetch=request(206,'bytes 10-13/16');
+  await assert.rejects(network('layer.bin',11,4,16),/206/);
+  globalThis.fetch=request(206,'bytes 11-14/16',6);
+  await assert.rejects(network('layer.bin',11,4,16),/Trailing/);
+  globalThis.fetch=async()=>new Response(new Uint8Array(4),{status:206,headers:{
+    'Content-Range':'bytes 11-14/16','Content-Length':'5',
+  }});
+  await assert.rejects(network('layer.bin',11,4,16),/206/);
+} finally {
+  globalThis.fetch=realFetch;
+}
+console.log('Browser decoder agrees with the Python encoder.');

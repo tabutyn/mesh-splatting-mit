@@ -57,7 +57,8 @@ def _fragments(mesh: Mesh, camera: Camera, radius: float):
         q = (inv[f, 0] * (x + 0.5)[:, None] + inv[f, 1] * (y + 0.5)[:, None]
              + inv[f, 2])
         iz = q.sum(axis=1)
-        inside = (q >= -radius * normals[f] - 1e-12).all(axis=1)
+        # Match the relative edge tolerance of the CUDA z-buffer at any scale.
+        inside = (q >= -radius * normals[f] - 1e-12 - 1e-9 * iz[:, None]).all(axis=1)
         use = inside & (iz > 0) & (iz <= 1 / _NEAR)
         if use.any():
             k = f[use]

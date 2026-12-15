@@ -10,6 +10,23 @@ optimization schedule and file formats differ from the authors' systems.
 | Tang et al., [T²-Splat](https://arxiv.org/abs/2611.06974), Nov 2026 | Refine topology before fitting residual RGB grids in barycentric coordinates | Split longest edges by accumulated squared error. Omit collapse, learned topology scheduling, mirror packing and mip filtering. |
 | Pan et al., [Beyond Vertex Interpolation](https://arxiv.org/abs/2612.14535), Dec 2026 | Attach an additive correction to the visible surface and optimize it with the vertex appearance | Nearest opaque hit and explicit per-face bilinear grids. The full BVI method uses a multiresolution hash encoder, an MLP and directional residuals. |
 
+## Progressive representation
+
+The [coarse mesh](baking.md#compact-browser-delivery) is quantized once in a
+common coordinate frame. [Refinements](lod.md) reconstruct shared interior
+edges deterministically, carrying signed normal offsets and sparse face
+indices. The following work provides context for the design tradeoffs.
+
+| Research | Design question | Implementation here |
+| --- | --- | --- |
+| Kuth et al., [Towards Practical Meshlet Compression](https://arxiv.org/abs/2404.06359) | How much work belongs in the real-time decoder? | Store independent byte ranges. Generate child connectivity from the parent topology on demand. No mesh shaders or optimized triangle strips are required. |
+| Zhang et al., [DJM](https://arxiv.org/abs/2606.22880), June 2026 | How does displacement interact with triangle distortion? | Preserve the input base and reject local winding reversals after rounding. This check cannot guarantee global injectivity or prevent all self-intersections. |
+| Kim et al., [Transformer-Based Joint Entropy Modeling for Progressive Lossless Triangle-Mesh Compression](https://arxiv.org/abs/2612.09555), December 2026 | What is the cost of progressive access compared with compressing once? | Benchmark independently compressed levels against a complete pre-expanded stream. Select among dense and sparse encodings by their actual compressed size. Quantization is lossy and there is no learned decoder. |
+
+These are related approaches. No results from their benchmarks are
+attributed to this implementation. See [the local comparison protocol](lod.md#compare-transfer-and-decoding-costs)
+for payload definitions and limits.
+
 ## From calibrated views to a mesh
 
 The camera convention is world-to-camera `R X + t`, with x right, y down,
