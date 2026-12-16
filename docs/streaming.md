@@ -132,9 +132,11 @@ local package.
 
 ## Browser worker
 
-The source distribution includes [web/stream.mjs](../web/stream.mjs) and
-[its geometry decoder](../web/multiview-refinement-codec.mjs). Serve both
-files from the same directory. Use a module worker in a secure context
+Serve [web/stream.mjs](../web/stream.mjs),
+[its geometry decoder](../web/multiview-refinement-codec.mjs) and
+[the patch data module](../web/multiview-gpu-data.mjs) in the same
+directory. The decoder imports the data module in either rendering mode.
+Use a module worker in a secure context
 with Web Crypto, Streams and `DecompressionStream`. No renderer is required.
 The example consumes a trusted MVS1 descriptor from the encoder and a
 trusted `{bytes, sha256}` descriptor for the exact manifest file. In this

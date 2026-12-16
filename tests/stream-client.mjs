@@ -5,6 +5,7 @@ import {createHash} from 'node:crypto';
 import {join} from 'node:path';
 import {readBase, readIndex, openDetail, httpsRanges} from '../web/stream.mjs';
 import {parsePatch,refinePatch} from '../web/multiview-refinement-codec.mjs';
+import {gpuPatchInfo,gpuTransfers,pullCorner} from '../web/multiview-gpu.mjs';
 
 const dir = process.argv[2];
 const expected = JSON.parse(await readFile(join(dir,'expected.json'),'utf8'));
@@ -170,6 +171,85 @@ for await(const patch of client.refinements(expected.id,{morph:true})) {
   }
 }
 assert.equal(calls.length-beforeMorph,2);
+// In the worker path only compact topology, parent coordinates and nonzero
+// offsets cross the message boundary. Verify every emitted corner against
+// the independent Python surface and both of its UV layouts.
+const pulled=client.refinements(expected.id,{gpu:true});
+const expanded=client.refinements(expected.id);
+let previous=null;
+for (const item of expected.levels) {
+  const next=(await pulled.next()).value;
+  const data=structuredClone(next,{transfer:gpuTransfers(next)});
+  assert.equal(next.pull.byteLength,0);
+  assert.equal(next.parents.byteLength,0);
+  const reference=(await expanded.next()).value;
+  assert(!('position' in data) && !('parentDelta' in data) && !('uv' in data));
+  const info=gpuPatchInfo(data);
+  const spec=index.tiles[expected.id].levels[data.level-1];
+  assert.equal(info.triangles,spec.triangles);
+  assert.equal(info.moved,spec.movedEdges);
+  assert.equal(sha(data.parents.buffer),item.parents);
+  assert(info.bytes<reference.position.byteLength+reference.uv.byteLength);
+  const bytes=await readFile(join(dir,'parent-'+data.level+'.f32'));
+  const coarse=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+  const current=new Map();
+  for (let k=0;k<3*info.triangles;k++) {
+    const a=pullCorner(data,k,0), b=pullCorner(data,k,1), mid=pullCorner(data,k,.5);
+    assert.equal(data.parents[b.chart],b.parent);
+    assert.equal(b.bary.reduce((x,y)=>x+y),1);
+    assert(b.bary.every(x=>x>=0 && x<=1));
+    if (previous?.has(a.id)) assert.deepEqual(previous.get(a.id),a.position);
+    if (a.id<info.vertices) assert.deepEqual(a.position,b.position);
+    if (current.has(b.id)) assert.deepEqual(current.get(b.id),b.position);
+    current.set(b.id,b.position);
+    for (let d=0;d<3;d++) {
+      const q=3*k+d;
+      assert(Math.abs(a.position[d]-coarse.getFloat32(4*q,true))<=2e-7);
+      assert(Math.abs(b.position[d]-reference.position[q])<=2e-7);
+      assert(Math.abs(mid.position[d]-(a.position[d]+b.position[d])*.5)<=2e-7);
+    }
+    for (const [layout,uv,chart,base] of [
+      [header.pages[data.page],reference.uv,b.parent,true],
+      [spec.texture,reference.detailUv,b.chart,false],
+    ]) {
+      const pitch=layout.resolution+2,columns=layout.width/pitch;
+      const origin=[chart%columns, Math.floor(chart/columns)];
+      for (let d=0;d<2;d++) {
+        const texel=origin[d]*pitch+1.5+b.bary[d+1]*(layout.resolution-1);
+        const scale=base?65535/(d?layout.height:layout.width):4;
+        assert.equal(Math.round(texel*scale),uv[2*k+d]);
+      }
+    }
+  }
+  previous=current;
+}
+assert((await pulled.next()).done && (await expanded.next()).done);
+// L1 must remain canonical even when a worker closes over the compact
+// preference. L2 is free to elide strictly linear interior edges only.
+const captured=client.refinements(expected.id,{gpu:true,gpuCompact:true});
+const marked=new Set();
+for(const item of expected.levels) {
+  const part=(await captured.next()).value;
+  const data=structuredClone(part,{transfer:gpuTransfers(part)});
+  assert.equal(part.info.byteLength,0);
+  const info=gpuPatchInfo(data),spec=index.tiles[expected.id].levels[data.level-1];
+  assert.equal(info.sourceTriangles,spec.triangles);
+  assert.equal(info.sourceEdges,spec.edges);
+  assert.equal(info.moved,spec.movedEdges);
+  assert.equal(sha(data.parents.buffer),item.parents);
+  assert.equal(info.compact,info.level===2);
+  assert.equal(info.triangles+2*info.omittedEdges,spec.triangles);
+  const current=new Set();
+  for(let k=0;k<3*info.triangles;k++) {
+    const c=pullCorner(data,k);
+    assert.equal(c.parent,data.parents[c.chart]);
+    if(c.id<info.vertices)assert.equal(c.displaced,marked.has(c.id));
+    else if(c.displaced)current.add(c.id);
+  }
+  assert.equal(current.size,spec.movedEdges);
+  for(const id of current)marked.add(id);
+}
+assert((await captured.next()).done);
 assert.equal(await client.photo(expected.id,0),null);
 for(const level of [1,2]) {
   const atlas=await client.photo(expected.id,level);
@@ -203,6 +283,8 @@ for await (const item of readBase(split(await readFile(join(dir,'thin.mvm'))),th
 }
 const unsafe=openDetail(thinHeader,thinSource,thin.transfer,thin.index,read);
 await assert.rejects(unsafe.refinements(0).next(),/inverted child/);
+await assert.rejects(unsafe.refinements(0,{gpu:true}).next(),/inverted child/);
+await assert.rejects(unsafe.refinements(0,{gpu:true,gpuCompact:true}).next(),/inverted child/);
 assert.throws(()=>refinePatch({
   xyz:new Float64Array([0,0,0,1,0,0,.5,0,0,0,1,0]),
   corners:new Uint32Array([0,1,2,1,0,3]), charts:new Uint32Array([0,1]),

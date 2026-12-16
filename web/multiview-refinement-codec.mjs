@@ -1,3 +1,5 @@
+import {nextParent,packGpuPatch} from './multiview-gpu-data.mjs';
+
 // MVD1 contains only the new displacements for each level. Its vertex IDs
 // come from MVM1's original indexed topology, before expansion for rendering.
 function check(ok,message){
@@ -106,10 +108,11 @@ export function parsePatch(bytes,tile,level,pageTriangles){
   return {faces,residuals};
 }
 
-export function basePatch(header,source,page,parents){
+export function basePatch(header,source,page,parents,gpu=false){
   const data=new DataView(source);
   const pageFirst=header.pages.slice(0,page).reduce((n,p)=>n+p.triangles,0);
   const vertices=new Map(),xyz=new Float64Array(parents.length*9);
+  const display=gpu?new Float32Array(xyz.length):null;
   const corners=new Uint32Array(parents.length*3),charts=new Uint32Array(parents.length);
   const bary=new Uint8Array(corners.length);
   for(let f=0;f<parents.length;f++){
@@ -127,28 +130,46 @@ export function basePatch(header,source,page,parents){
         for(let axis=0;axis<3;axis++){
           const q=data.getUint16(6*id+axis*2,true);
           xyz[local*3+axis]=header.min[axis]+header.extent[axis]*q/65535;
+          if(display)display[local*3+axis]=q/65535;
         }
       }
       corners[f*3+k]=local;
     }
   }
-  return {xyz:xyz.subarray(0,vertices.size*3),corners,charts,bary};
+  const mesh={xyz:xyz.subarray(0,vertices.size*3),corners,charts,bary};
+  if(display)mesh.display=display.subarray(0,vertices.size*3);
+  return mesh;
 }
 
 // A short offset can still turn a thin triangle inside out. Check only
 // the children of moved faces, in their original parent's plane.
-function checkChildren(parent,children,a,b,c,indices,first,last){
+function checkChildren(parent,children,a,b,c,indices,first,last,sweep){
   const p=3*a,q=3*b,r=3*c;
   const ux=parent[q]-parent[p],uy=parent[q+1]-parent[p+1],uz=parent[q+2]-parent[p+2];
   const vx=parent[r]-parent[p],vy=parent[r+1]-parent[p+1],vz=parent[r+2]-parent[p+2];
   const nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx;
-  const floor=1e-5*(nx*nx+ny*ny+nz*nz);
+  const area2=nx*nx+ny*ny+nz*nz,floor=1e-5*area2;
   for(let cursor=first;cursor<last;cursor+=3){
     const x=3*indices[cursor],y=3*indices[cursor+1],z=3*indices[cursor+2];
     const dx=children[y]-children[x],dy=children[y+1]-children[x+1],dz=children[y+2]-children[x+2];
     const ex=children[z]-children[x],ey=children[z+1]-children[x+1],ez=children[z+2]-children[x+2];
     const oriented=nx*(dy*ez-dz*ey)+ny*(dz*ex-dx*ez)+nz*(dx*ey-dy*ex);
     check(Number.isFinite(oriented)&&oriented>=floor,'inverted child triangle');
+    if(!sweep)continue;
+    // A child with fewer than two moving corners has linear signed area.
+    // Every other child starts at precisely one quarter of its parent.
+    const i=x-parent.length,j=y-parent.length,k=z-parent.length;
+    if((i>=0)+(j>=0)+(k>=0)<2)continue;
+    const ax=i<0?0:sweep[i],ay=i<0?0:sweep[i+1],az=i<0?0:sweep[i+2];
+    const bx=(j<0?0:sweep[j])-ax,by=(j<0?0:sweep[j+1])-ay,bz=(j<0?0:sweep[j+2])-az;
+    const cx=(k<0?0:sweep[k])-ax,cy=(k<0?0:sweep[k+1])-ay,cz=(k<0?0:sweep[k+2])-az;
+    const quadratic=nx*(by*cz-bz*cy)+ny*(bz*cx-bx*cz)+nz*(bx*cy-by*cx);
+    // A(t) = start - 2*half*t + quadratic*t*t. A convex minimum
+    // lies inside the animation exactly when 0 < half < quadratic.
+    const start=.25*area2,half=.5*(start+quadratic-oriented);
+    check(Number.isFinite(quadratic)&&Number.isFinite(half)&&
+      (!(half>0&&half<quadratic)||start-half*(half/quadratic)>=floor),
+      'inverted child during transition');
   }
 }
 
@@ -187,8 +208,16 @@ export function refinePatch(mesh,residuals,step,triangleCount,motion){
     motion.start=xyz.length;
     motion.delta=new Float32Array(residuals.length*3);
     motion.peak=0;
+    if(motion.extent){
+      motion.ends=new Uint32Array(2*residuals.length);
+      motion.nonzero=new Uint8Array(residuals.length);
+      motion.inherited=new Uint8Array(triangleCount);
+    }
   }
   const mid=new Int32Array(byPair.size);mid.fill(-1);
+  // Reuse each normal after the last read. Split ordinals never exceed the
+  // current edge ordinal, even when boundary edges have been skipped.
+  const sweep=motion?normal:null;
   let splits=0;
   for(let edge=0;edge<byPair.size;edge++){
     if(degree[edge]!==2)continue;
@@ -207,49 +236,103 @@ export function refinePatch(mesh,residuals,step,triangleCount,motion){
     const displacement=code*step;
     const index=vertexCount+splits++;
     mid[edge]=index;
+    if(motion?.ends){
+      motion.ends[2*(splits-1)]=a/3;
+      motion.ends[2*(splits-1)+1]=b/3;
+      motion.nonzero[splits-1]=code?1:0;
+    }
     for(let axis=0;axis<3;axis++){
       const delta=code?displacement*(normal[j+axis]/length):0;
+      if(sweep)sweep[3*(splits-1)+axis]=delta;
       positions[index*3+axis]=(xyz[a+axis]+xyz[b+axis])*.5+delta;
-      if(motion){
+      if(motion?.extent){
+        const j=index*3+axis-motion.start;
+        motion.delta[j]=delta/(motion.extent[axis]||1);
+        check(Number.isFinite(motion.delta[j]),'nonfinite GPU displacement');
+      }else if(motion){
         motion.delta[index*3+axis-motion.start]=-delta;
         motion.peak=Math.max(motion.peak,Math.abs(delta));
       }
     }
   }
   check(splits===residuals.length,'unused residuals');
-  const indices=new Uint32Array(triangleCount*3),coords=new Uint8Array(indices.length);
-  const owners=new Uint32Array(triangleCount);
-  let cursor=0,owner=0;
-  function put(a,b,c,u,v,w){
-    indices[cursor]=a;indices[cursor+1]=b;indices[cursor+2]=c;
-    coords[cursor]=u;coords[cursor+1]=v;coords[cursor+2]=w;
-    owners[cursor/3]=owner;cursor+=3;
+  function affected(i){
+    return moved[edgeId[i]]+moved[edgeId[i+1]]+moved[edgeId[i+2]];
   }
-  for(let i=0;i<size;i+=3){
-    owner=charts[i/3];
-    const m0=mid[edgeId[i]],m1=mid[edgeId[i+1]],m2=mid[edgeId[i+2]];
-    const count=(m0>=0)+(m1>=0)+(m2>=0);
-    if(!count){put(corners[i],corners[i+1],corners[i+2],bary[i],bary[i+1],bary[i+2]);continue;}
-    // Rotate until the selected edges are first. M, N, P lie on AB, BC, CA.
-    const shift=count===3?0:count===1?(m0>=0?0:m1>=0?1:2):(m2<0?0:m0<0?1:2);
-    const ia=i+shift,ib=i+(shift+1)%3,ic=i+(shift+2)%3;
-    const a=corners[ia],b=corners[ib],c=corners[ic],u=bary[ia],v=bary[ib],w=bary[ic];
-    const m=mid[edgeId[ia]],n=mid[edgeId[ib]],p=mid[edgeId[ic]];
-    const s=(u+v)/2,t=(v+w)/2,r=(w+u)/2;
-    const begin=cursor;
-    if(count===3){
-      put(a,m,p,u,s,r);put(m,b,n,s,v,t);put(p,n,c,r,t,w);put(m,n,p,s,t,r);
-    }else{
-      put(a,m,c,u,s,w);
-      if(count===2){put(m,n,c,s,t,w);put(m,b,n,s,v,t);}
-      else put(m,b,c,s,v,w);
+  function triangulate(count,validate){
+    const indices=new Uint32Array(count*3),coords=new Uint8Array(indices.length);
+    const owners=new Uint32Array(count);
+    let cursor=0,owner=0,previous=0;
+    const prior=motion?.prior,firstPrior=vertexCount-(prior?.length??0);
+    if(prior)motion.previous=new Uint8Array(count);
+    // Bit k marks the edge opposite corner k when it lies on an immediate
+    // parent edge. Both halves of a divided edge inherit its wire.
+    function put(a,b,c,u,v,w,inherited){
+      if(motion?.inherited)motion.inherited[cursor/3]=inherited;
+      if(prior)motion.previous[cursor/3]=previous;
+      indices[cursor]=a;indices[cursor+1]=b;indices[cursor+2]=c;
+      coords[cursor]=u;coords[cursor+1]=v;coords[cursor+2]=w;
+      owners[cursor/3]=owner;cursor+=3;
     }
-    if(moved[edgeId[i]]||moved[edgeId[i+1]]||moved[edgeId[i+2]]){
-      checkChildren(xyz,positions,corners[i],corners[i+1],corners[i+2],indices,begin,cursor);
+    for(let i=0;i<size;i+=3){
+      owner=charts[i/3];
+      const m0=mid[edgeId[i]],m1=mid[edgeId[i+1]],m2=mid[edgeId[i+2]];
+      const splits=(m0>=0)+(m1>=0)+(m2>=0);
+      // Rotate until the selected edges are first. M, N, P lie on AB, BC, CA.
+      const shift=splits===1?(m0>=0?0:m1>=0?1:2):splits===2?(m2<0?0:m0<0?1:2):0;
+      const ia=i+shift,ib=i+(shift+1)%3,ic=i+(shift+2)%3;
+      const a=corners[ia],b=corners[ib],c=corners[ic],u=bary[ia],v=bary[ib],w=bary[ic];
+      if(prior)previous=(prior[a-firstPrior]?1:0)|(prior[b-firstPrior]?2:0)|(prior[c-firstPrior]?4:0);
+      if(!splits){put(a,b,c,u,v,w,7);continue;}
+      const m=mid[edgeId[ia]],n=mid[edgeId[ib]],p=mid[edgeId[ic]];
+      const s=(u+v)/2,t=(v+w)/2,r=(w+u)/2;
+      const begin=cursor;
+      if(splits===3){
+        put(a,m,p,u,s,r,6);put(m,b,n,s,v,t,5);put(p,n,c,r,t,w,3);put(m,n,p,s,t,r,0);
+      }else{
+        put(a,m,c,u,s,w,6);
+        if(splits===2){put(m,n,c,s,t,w,1);put(m,b,n,s,v,t,5);}
+        else put(m,b,c,s,v,w,5);
+      }
+      const changes=validate?affected(i):0;
+      if(changes){
+        checkChildren(xyz,positions,corners[i],corners[i+1],corners[i+2],indices,begin,cursor,
+          changes>1?sweep:null);
+      }
+    }
+    check(cursor===indices.length,'topology mismatch');
+    return {corners:indices,bary:coords,charts:owners};
+  }
+  const canonical=triangulate(triangleCount,true);
+  if(motion?.compact&&motion.ends){
+    // Keep the exact triangulation of *every* parent touched by a displacement.
+    // The shared edge table forces its planar neighbors to retain matching
+    // midpoints. The remainder may be triangulated without those linear splits.
+    const keep=new Uint8Array(mid.length);
+    for(let i=0;i<size;i+=3)if(affected(i)){
+      keep[edgeId[i]]=keep[edgeId[i+1]]=keep[edgeId[i+2]]=1;
+    }
+    let retained=0;
+    for(let e=0;e<mid.length;e++){
+      if(mid[e]<0)continue;
+      if(!keep[e]){mid[e]=-1;continue;}
+      const from=mid[e]-vertexCount;
+      mid[e]=vertexCount+retained;
+      if(from!==retained){
+        motion.ends.copyWithin(2*retained,2*from,2*from+2);
+        motion.delta.copyWithin(3*retained,3*from,3*from+3);
+        motion.nonzero[retained]=motion.nonzero[from];
+      }
+      retained++;
+    }
+    if(retained<splits){
+      motion.ends=motion.ends.subarray(0,2*retained);
+      motion.delta=motion.delta.subarray(0,3*retained);
+      motion.nonzero=motion.nonzero.subarray(0,retained);
+      motion.draw=triangulate(size/3+2*retained,false);
     }
   }
-  check(cursor===indices.length,'topology mismatch');
-  return {xyz:positions,corners:indices,bary:coords,charts:owners};
+  return {xyz:positions,...canonical};
 }
 
 function chartUv(mesh,atlas,parents){
@@ -286,7 +369,8 @@ export class ParentTopologyCache {
     return item;
   }
   save(id,mesh,parents){
-    const size=mesh.xyz.byteLength+mesh.corners.byteLength+mesh.bary.byteLength+mesh.charts.byteLength+parents.byteLength;
+    const size=mesh.xyz.byteLength+mesh.corners.byteLength+mesh.bary.byteLength+mesh.charts.byteLength+
+      (mesh.display?.byteLength??0)+(mesh.displaced?.byteLength??0)+parents.byteLength;
     this.take(id);
     if(size>this.limit)return;
     while(this.bytes+size>this.limit)this.take(this.entries.keys().next().value);
@@ -311,13 +395,13 @@ function checkBounds(xyz,bounds,final){
   }
 }
 
-export async function decodePatch(header,source,tile,chunks,{cache,keepParent=false,onInflate,signal,morph=false}={}){
+export async function decodePatch(header,source,tile,chunks,{cache,keepParent=false,onInflate,signal,morph=false,gpu=false,gpuCompact=false}={}){
   check(chunks.length===1||chunks.length===2,'expected one or two levels');
   const page=header.pages[tile.page];
-  const key=tile.id+':'+tile.levels[0].sha256;
+  const key=(gpu?'gpu:':'')+tile.id+':'+tile.levels[0].sha256;
   const parent=chunks.length===2?cache?.take(key):null;
-  const motion=morph?{}:null;
-  let mesh=parent?.mesh,parents=parent?.parents;
+  const motion=morph&&!gpu?{}:null;
+  let mesh=parent?.mesh,parents=parent?.parents,packed;
   for(let index=parent?1:0;index<chunks.length;index++){
     const compressed=chunks[index];
     const level=tile.levels[index];
@@ -327,12 +411,23 @@ export async function decodePatch(header,source,tile,chunks,{cache,keepParent=fa
     const {faces,residuals}=parsePatch(data,tile,index+1,page.triangles);
     if(index===0){
       parents=faces;
-      mesh=basePatch(header,source,tile.page,faces);
+      mesh=basePatch(header,source,tile.page,faces,gpu);
     }
-    mesh=refinePatch(mesh,residuals,level.step,level.triangles,index+1===chunks.length?motion:null);
+    const last=index+1===chunks.length;
+    const split=gpu?{extent:header.extent,prior:mesh.displaced,compact:gpuCompact&&index===1}:last?motion:null;
+    const previous=mesh;
+    mesh=refinePatch(previous,residuals,level.step,level.triangles,split);
     checkBounds(mesh.xyz,tile.bounds,index+1===tile.levels.length);
+    if(gpu){
+      if(last)packed=packGpuPatch(parents,previous.display,mesh,split,index+1);
+      if(!last||index===0&&keepParent&&cache){
+        mesh.display=nextParent(previous.display,split);
+        mesh.displaced=split.nonzero;
+      }
+    }
   }
   if(keepParent&&chunks.length===1)cache?.save(key,mesh,parents);
+  if(gpu)return packed;
   // Use the MVM1 group transform without quantizing the new detail to the
   // original site's 16-bit grid. Parent vertices are still on that exact grid.
   const position=new Float32Array(mesh.corners.length*3);

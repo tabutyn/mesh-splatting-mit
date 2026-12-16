@@ -127,7 +127,7 @@ class Split:
             uv = table[self.origin[:, None], self._all[2]]
         return Patch(xyz, self.faces, self.patch.face_ids, parent, uv)
 
-    def _guard(self, codes, step):
+    def _guard(self, codes, step, *, swept=False):
         """Remove displacements that would invert a child in its parent's plane."""
         # Linear midpoints cannot invert an unmodified face. On sparse
         # relief, especially at the terminal level, avoid building those
@@ -144,6 +144,25 @@ class Split:
             projected = np.einsum("ij,ij->i", np.cross(y - x, z - x), self.area[origin])
             area2 = self.area2[origin]
             flipped = (area2 > 1e-40) & (projected < 1e-5 * area2)
+            if swept:
+                # Signed area is linear for a child with at most one moving
+                # vertex. All other templates start at 1/4 of the parent.
+                fixed = len(self.patch.vertices)
+                moving = np.r_[np.zeros(fixed, bool), codes != 0]
+                rows = np.flatnonzero((moving[faces].sum(axis=1) > 1) & (area2 > 1e-40))
+                if len(rows):
+                    delta = np.zeros_like(xyz)
+                    delta[fixed:] = (codes.astype(np.float64) * step)[:, None] * self.normals
+                    da, db, dc = delta[faces[rows]].transpose(1, 0, 2)
+                    quadratic = np.einsum("ij,ij->i", np.cross(db-da, dc-da),
+                                          self.area[origin[rows]])
+                    start = .25 * area2[rows]
+                    half = .5 * (start + quadratic - projected[rows])
+                    # A(t) = start - 2*half*t + quadratic*t*t. Only an
+                    # interior, convex minimum can beat both endpoints.
+                    inner = (half > 0) & (half < quadratic)
+                    t = half[inner] / quadratic[inner]
+                    flipped[rows[inner]] |= start[inner] - t*half[inner] < 1e-5*area2[rows[inner]]
             if not flipped.any():
                 return
             touched = self.slots[origin[flipped]]
@@ -155,8 +174,8 @@ class Split:
         # encoder or emit an inside-out patch.
         codes.fill(0)
 
-    def check_codes(self, codes, step):
-        """Recheck the encoder's geometric constraints on a decoded range."""
+    def check_codes(self, codes, step, *, swept=False):
+        """Check a decoded range. Optionally require safe intermediate shapes."""
         if not codes.any():
             return
         # The cap is applied before rounding. Even the lowest possible
@@ -166,7 +185,7 @@ class Split:
         if np.any(lower > _MAX_RELIEF * self.length + 1e-9):
             raise ValueError("Displacement exceeds the edge-length limit")
         checked = codes.copy()
-        self._guard(checked, step)
+        self._guard(checked, step, swept=swept)
         if not np.array_equal(codes, checked):
             raise ValueError("Displacement would invert a child triangle")
 
@@ -190,5 +209,5 @@ class Split:
         codes = np.rint(values / step).clip(-127, 127).astype(np.int8)
         before = codes.copy()
         if codes.any():
-            self._guard(codes, step)
+            self._guard(codes, step, swept=True)
         return codes, step, observed, int(np.count_nonzero(before != codes))

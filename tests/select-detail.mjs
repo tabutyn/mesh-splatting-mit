@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {selectDetail} from '../web/select.mjs';
-import {MeshTransition} from '../web/multiview-transition.mjs';
+import {MeshTransition,PatchPhotos} from '../web/multiview-transition.mjs';
 
 const transition=new MeshTransition(200);
 assert.deepEqual(transition.advance(2,0,50),{level:0,amount:0,active:false});
@@ -19,6 +19,60 @@ for(const args of [[3,2,10],[1,-1,50],[1,2,NaN],[0,2,-1]]) {
   assert.throws(()=>transition.advance(...args),RangeError);
 }
 assert.throws(()=>new MeshTransition(-1),RangeError);
+const scrub=new MeshTransition(200);
+for(const target of [2,1.5,1.75,1,.5,.25,0,2]){
+  for(let i=0;i<10;i++)scrub.advance(2,2,50,target);
+  const held=scrub.advance(2,2,5000,target);
+  assert.equal(scrub.position,target);
+  assert.equal(held.level,Math.ceil(target));
+  assert.equal(held.active,false);
+  if(target%1===.5)assert.equal(held.amount,.5);
+}
+for(const target of [-.1,NaN,Infinity,2.01])assert.throws(()=>scrub.advance(2,2,5,target),RangeError);
+assert.equal(new MeshTransition(0).advance(2,1,0,1.75).level,1);
+
+// A photo can lose its budget while geometry stays visible. Rebind both
+// draws before disposing the old texture, even on a rapid reversal.
+for (const shared of [true,false]) {
+  const events=[];
+  const levels=[0,shared?0:256].map(offset=>({texture:{bundle:2,offset}}));
+  const cache=new PatchPhotos(levels,()=>events.push('bind'));
+  const texture=id=>({dispose(){
+    assert.ok(!cache.slots.some(p=>p?.map===this));
+    events.push(id);
+  }});
+  cache.install(2,texture('fine'));
+  for(let i=0;i<4;i++)cache.advance(2,50);
+  assert.equal(cache.slots[1].blend,1);
+  cache.advance(0,50);
+  const partial=cache.slots[1].blend;
+  assert.ok(partial>0&&partial<1);
+  cache.advance(2,50);
+  assert.equal(cache.slots[1].blend,1);
+  for(let i=0;i<5;i++)cache.advance(1,50);
+  assert.equal(cache.slots[1].blend,1);
+  if(shared){
+    assert.equal(cache.slots[0],cache.slots[1]);
+    assert.throws(()=>cache.install(1,{}),/duplicate/);
+    cache.advance(0,0,false);
+    assert.deepEqual(events,['bind','bind','fine']);
+  }else{
+    cache.install(1,texture('coarse'));
+    for(let i=0;i<5;i++)cache.advance(1,50);
+    assert.equal(cache.slots[1],null);
+    assert.equal(cache.slots[0].blend,1);
+    cache.advance(0,0,false);
+    assert.deepEqual(events,['bind','bind','bind','fine','bind','coarse']);
+  }
+  assert.deepEqual(cache.slots,[null,null]);
+}
+let disposed=0;
+const alias=new PatchPhotos([1,2].map(()=>({texture:{bundle:1,offset:0}})),()=>{});
+alias.install(1,{dispose(){disposed++;}});
+alias.advance(2,50);
+assert.equal(alias.slots[1].ageMs,50);
+alias.dispose();alias.dispose();
+assert.equal(disposed,1);
 
 const level = (triangles, bytes, width) => ({
   triangles, bytes, texture: {width, height:width, bytes:width * 3},

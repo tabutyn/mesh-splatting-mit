@@ -23,7 +23,10 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m pip install ".[test]"
+      - if: runner.os != 'Windows'
+        run: python -m pip install ".[test]"
+      - if: runner.os == 'Windows'
+        run: python -m pip install ".[test,cpu]"
       - run: python -m pytest -q
       - run: meshsplat demo --width 384 --steps 0 --out runs/demo
       - run: meshsplat survey --help
@@ -31,6 +34,19 @@ jobs:
       - run: meshsplat-fuse runs/demo/scene runs/depths --out runs/fused --voxel-size 0.05
       - run: meshsplat-bake runs/demo/scene runs/fused/mesh.npz --out runs/textured
       - run: meshsplat-webmesh runs/fused/mesh.npz runs/textured --predict --out runs/scene.mvm
+      - run: meshsplat-relight --help
+      - run: meshsplat-occlusion --help
+      - run: node --check examples/inspect.mjs
+      - name: Trace the demo sky and check the field binding
+        if: runner.os == 'Windows'
+        run: |
+          meshsplat-relight runs/scene.mvm --out runs/scene.mvl --samples 17
+          python -c "from pathlib import Path; from meshsplat.lod import read_base; from meshsplat.lightfield import decode; b=read_base('runs/scene.mvm'); assert decode(Path('runs/scene.mvl').read_bytes(), b.sha256, len(b.vertices)).shape==(len(b.vertices),4)"
+      - name: Verify multilayer visibility on the installed package
+        if: runner.os == 'Windows'
+        run: |
+          meshsplat-occlusion runs/scene.mvm runs/demo/scene runs/depths runs/visibility --stencil-layers 3
+          python -c "import json, pathlib; m=json.loads(pathlib.Path('runs/visibility/occlusion.json').read_bytes()); assert m['format']=='MVO2' and m['requiresStencil'] and 2<=m['stencilLayers']<=3"
       - run: python -c "from meshsplat.lod import read_base; assert len(read_base('runs/scene.mvm').faces)"
       - run: meshsplat-support --help
       - run: meshsplat-complete --help
@@ -47,4 +63,4 @@ jobs:
           assert any(len(t['levels']) == 2 and t['levels'][1]['movedEdges'] > 0 and
           'texture' in t['levels'][1] for t in m['tiles'])"
       - name: Check installed kernel sources
-        run: python -c "from importlib.resources import files; assert all((files('meshsplat') / (name + '.cu')).is_file() for name in ('cuda', 'gpu_bake', 'gpu_geometry', 'stereo', 'detail'))"
+        run: python -c "from importlib.resources import files; assert all((files('meshsplat') / (name + '.cu')).is_file() for name in ('cuda', 'gpu_bake', 'gpu_geometry', 'stereo', 'detail', 'sky'))"

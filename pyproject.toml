@@ -15,6 +15,7 @@ dependencies = ["numpy>=1.24", "scipy>=1.10", "Pillow>=10"]
 [project.optional-dependencies]
 test = ["pytest>=8", "scikit-image>=0.22"]
 multiview = ["scikit-image>=0.22"]
+cpu = ["numba>=0.61"]
 cuda = [
     "cupy-cuda12x>=14,<15",
     "nvidia-cuda-nvrtc-cu12>=12.6,<13",
@@ -37,6 +38,8 @@ meshsplat-complete = "meshsplat.completion:main"
 meshsplat-audit = "meshsplat.audit:main"
 meshsplat-lod = "meshsplat.lod:main"
 meshsplat-photos = "meshsplat.photos:main"
+meshsplat-relight = "meshsplat.relight:main"
+meshsplat-occlusion = "meshsplat.occlusion:main"
 meshsplat-webmesh = "meshsplat.webmesh:main"
 
 [tool.setuptools.packages.find]

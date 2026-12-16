@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mesh inspector</title>
+<link rel="icon" href="data:,">
+<style>
+:root{color-scheme:dark;font:14px/1.4 system-ui,sans-serif;background:#10181e;color:#ebf1f3;accent-color:#65e0c0}
+*{box-sizing:border-box}
+body{margin:0}
+canvas{display:block;width:100%;height:100dvh;touch-action:none;cursor:grab;outline-offset:-3px}
+canvas:active{cursor:grabbing}
+aside{position:absolute;top:18px;left:18px;width:min(258px,100vw - 36px);
+ max-height:calc(100dvh - 36px);overflow:auto;border:1px solid #a8c9d232;
+ background:#10191eef;box-shadow:0 8px 48px #0003;border-radius:12px;padding:16px}
+h1{font-size:17px;letter-spacing:-.4px;margin:0}
+p{margin:4px 0;color:#a5bcc4;font-size:12px}
+#status{color:#7ce5ca;margin-bottom:12px}
+#status[data-error]{color:#ffb79c}
+fieldset{border:0;border-top:1px solid #32434a;padding:12px 0 0;margin:12px 0 0}
+label,.line{display:flex;align-items:center;gap:8px;margin:6px 0}
+label[for],.line{justify-content:space-between}
+input[type=checkbox]{margin:0 1px;width:15px;height:15px}
+input[type=range]{margin:0;width:100%;cursor:pointer}
+select,button{font:inherit;color:#dcecef;background:#1c3039;border:1px solid #455d68;padding:5px 8px;border-radius:6px}
+button{cursor:pointer}
+output,#stats{font:12px/1.6 ui-monospace,monospace;white-space:pre-line;color:#8ee5d1}
+#stats{color:#afc7d0}
+:focus-visible{outline:2px solid #8ee5d1}
+@media(max-width:900px) and (orientation:portrait) {
+  canvas{height:55dvh}
+  aside{top:55dvh;left:0;width:100%;max-height:45dvh;padding:12px 18px;border-radius:0}
+  input,select,button{min-height:28px}
+  input[type=checkbox]{width:19px}
+}
+@media(max-width:900px) and (orientation:landscape) {
+  canvas{width:calc(100% - 230px);margin-left:230px}
+  aside{top:0;left:0;width:230px;max-height:100dvh;padding:12px;border-radius:0}
+}
+</style>
+</head>
+<body>
+<canvas id="view" aria-label="Reconstructed mesh. Drag or use arrow keys to orbit. Pinch, scroll or use plus and minus to zoom. Home fits the view." tabindex="0"></canvas>
+<aside>
+<h1>Mesh inspector</h1>
+<p id="status" role="status">Loading the base mesh…</p>
+<div id="stats"></div>
+<fieldset id="surface" disabled>
+  <label><input type="checkbox" id="wire">Wireframe</label>
+  <label><input type="checkbox" id="moved">Displaced vertices</label>
+  <label><input type="checkbox" id="levels">Color by LOD</label>
+  <label><input type="checkbox" id="area">Triangle area</label>
+  <div id="legend" hidden>
+    <div style="height:5px;border-radius:2px;background:linear-gradient(90deg,#d5615f,#dcaf55,#50bb99,#5e83d4)"></div>
+    <div class="line"><small>≤1 px²</small><small>4 px²</small><small>16 px²</small><small>≥256 px²</small></div>
+  </div>
+  <label for="position">LOD position <output id="phase">2.00</output></label>
+  <input type="range" id="position" min="0" max="2" step=".01" value="2">
+  <p>Limit the transition of nearby patches. Zoom in to request more detail.</p>
+</fieldset>
+<fieldset id="light" disabled>
+  <label for="mode">Light
+    <select id="mode">
+      <option value="original">Original texture</option>
+      <option value="neutral">Shadow reduced</option>
+      <option value="relit">Directional sun</option>
+    </select>
+  </label>
+  <div id="angles" hidden>
+    <label for="azimuth">Azimuth <output id="az"></output></label>
+    <input id="azimuth" type="range" step="1" min="0" max="360">
+    <label for="elevation">Elevation <output id="el"></output></label>
+    <input id="elevation" type="range" step="1" min="2" max="90">
+    <button type="button" id="reset">Reset sun</button>
+  </div>
+  <p id="notice"></p>
+</fieldset>
+<div class="line"><p>Drag to orbit<br>Pinch or scroll to zoom</p><button type="button" id="home">Fit</button></div>
+</aside>
+<script type="module" src="./inspect.mjs"></script>
+</body>
+</html>

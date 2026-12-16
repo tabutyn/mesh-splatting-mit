@@ -435,6 +435,41 @@ def test_thin_fold_rejects_inversion_but_allows_safe_detail():
     assert np.all(np.einsum("ij,ij->i", np.cross(b-a, c-a), split.area[split.origin]) > 0)
 
 
+@pytest.mark.parametrize("turn", [0, 1, 2])
+def test_swept_fold_between_valid_endpoints(turn):
+    # A coarse precision on the two short edges rounds both codes up. One
+    # corner briefly inverts near the end of the transition before recovering.
+    vertices = np.array([[.6481489235843113, .14069680928586042, 0], [0, 0, 0], [1, 0, 0],
+                         [.845887220791561, .7099523611199249, 3],
+                         [.6481489235843113, -.8260978807545303, 3]])
+    faces = np.array([[0, 1, 2], [1, 0, 3], [2, 1, 4]])
+    faces[0] = np.roll(faces[0], turn)
+    split = Split(Patch(vertices, faces, np.arange(3), None, None))
+    codes = np.where((split.ids == 0).any(axis=1), 1, -1).astype(np.int8)
+    step = .44941345691596357
+
+    def minimum(t):
+        xyz = split.positions(codes, step*t)
+        a, b, c = xyz[split.faces].transpose(1, 0, 2)
+        projected = np.einsum("ij,ij->i", np.cross(b-a, c-a), split.area[split.origin])
+        return np.min(projected/split.area2[split.origin])
+
+    assert min(minimum(t) for t in (0, .5, 1)) > 1e-5
+    assert minimum(.94) < 0
+    split.check_codes(codes, step)  # Compatible with previously encoded static data.
+    with pytest.raises(ValueError, match="invert"):
+        split.check_codes(codes, step, swept=True)
+    split.check_codes(codes, .01, swept=True)
+
+    def measure(*args, **kwargs):
+        return codes.astype(float), np.ones(len(codes), dtype=bool)
+
+    safe, _, observed, guarded = split.encode(2, measure, step)
+    assert observed == guarded == 2
+    assert not safe.any()
+    split.check_codes(safe, step, swept=True)
+
+
 def test_rounding_error_does_not_multiply_across_levels(tmp_path):
     base = _surface(tmp_path / "reference.mvm")
     tile = next(iter_tiles(base))
