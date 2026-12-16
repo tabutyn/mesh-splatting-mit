@@ -56,7 +56,8 @@ NPZ bytes. Across nine training splits, the first quarter of the detail
 bytes improved mean held-out PSNR by 2.16 dB over sending the same packets
 in face order. [Reproduce the comparison](docs/progressive.md#benchmark).
 Keep the original NPZ for further fitting. The Python reader and OBJ exporter
-accept MSP1. Browser geometry and texture streams use their existing formats.
+accept MSP1. A [browser decoder and worker](docs/progressive.md#browser-decoding)
+support progressive overviews before loading the full mesh and geometry LODs.
 
 ## Reconstruct from multiview photos
 

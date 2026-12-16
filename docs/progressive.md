@@ -111,7 +111,79 @@ the dense residual array required by the existing renderer. The default
 512 MiB guard covers final model arrays, excluding temporary work buffers.
 Set `max_decoded_bytes` on `Reader` or `meshsplat.progressive.load` for a
 larger trusted model. The writer keeps compressed packets until sorted.
-There is no browser decoder for MSP1.
+
+## Browser decoding
+
+The [ES module](../web/progressive.mjs) accepts both diffuse and directional
+models. It requires the browser's deflate `DecompressionStream`. Give it the
+header, directory and compressed base as one byte array. The total size is
+the size of the entire object. If the prefix size is unknown, pass the first
+76 bytes to `mspHeader(headerBytes, totalBytes)` and read `baseBytes` from
+the return value. Include those 76 bytes in the prefix.
+
+```js
+import {openMSP} from './web/progressive.mjs';
+
+const mesh = await openMSP(prefix, totalBytes);
+// Positions, indices and quantized vertex coefficients are available now.
+while (!mesh.complete) {
+  const start = mesh.bytesRead;
+  const chunk = await readRange(start, mesh.nextBytes);
+  await mesh.append(chunk, {start, onPacket: updateFaces});
+}
+```
+
+Supply your own byte transport and rendering callback. A chunk may contain
+multiple consecutive complete packets. The decoder rejects gaps, duplicates
+at the wrong offset and partial packets. It updates the same typed arrays
+throughout the transfer. The callback receives the group, first face, face
+count, precision pass and committed byte offset. Positions and coefficients
+are float64, indices uint32. Coefficients are already scaled. Residuals are
+signed integer codes with RGB triples in `mesh.support` order on each face.
+Multiply them by `mesh.header.step`. Each entry in `support` is a row-major
+texel index into the model's original square grid.
+
+### A worker for existing textured overviews
+
+The optional [overview encoder](../src/meshsplat/overview.py) converts an
+MVM1 or MVM2 mesh with 4×4 face charts. This is a specific diffuse profile
+of MSP1. It retains the source integer grid, vertex and face ordering and
+reconstructs the reachable RGB8 chart samples. It fits the shared constant
+vertex colors to corner samples, then codes the remaining per-face colors.
+This conversion does not add photographic evidence or change geometry.
+
+```python
+from pathlib import Path
+import json
+from meshsplat.overview import encode_overview
+
+desc = encode_overview("overview.mvm", "overview.msp")
+Path("overview.json").write_text(json.dumps(desc), encoding="utf-8")
+```
+
+Host the three `progressive*.mjs` modules alongside each other. Start
+[`progressive-worker.mjs`](../web/progressive-worker.mjs) as a module worker.
+Send `{type: "start", desc, lod, url}` with the trusted descriptor, the
+original overview's counts and SHA-256 in `lod`, and an absolute same-origin
+URL. The worker requests the base, then streams the remaining packet ranges.
+It also accepts servers that return the complete body to the first request.
+Each range is verified against the descriptor before decoding.
+
+- On a `page` event, use `page.group` to identify a GPU page. Base messages
+  include expanded unsigned-short positions and UVs. World positions are
+  `min + extent * xyz / 65535` per axis. Divide the UV coordinates by four
+  times the corresponding texture dimension. Upload the RGBA8 pixels in
+  top-to-bottom order with sRGB color, bilinear filtering and no mipmaps.
+- Return one `{type: "credit"}` after each upload. The worker allows six
+  outstanding pages. A renderer can therefore spread uploads across frames
+  without queuing an entire model. Later passes replace pixel data only.
+- Publish the mesh when `base` arrives. `done` means all precision passes
+  are committed. Handle `error` or worker startup failure by retaining a
+  verified preview or loading the source mesh. Terminate the worker on
+  cancellation, failure and completion.
+
+An MSP1 overview can be larger than its WebP-compressed source. Compare
+first usable bytes and total bytes independently when choosing a format.
 
 ## Binary layout
 
