@@ -3,7 +3,7 @@ import * as THREE from './three.module.js';
 import {readBase, readIndex, openDetail} from './stream.mjs';
 import {selectDetail} from './select.mjs';
 import {supportsGpuPatches, createGpuPatch, installBaseWire} from './multiview-gpu.mjs';
-import {MeshTransition, PatchPhotos, blendPhotos} from './multiview-transition.mjs';
+import {MeshTransition, PatchPhotos} from './multiview-transition.mjs';
 import {lightPage, fetchLightField} from './multiview-light-field.mjs';
 import {createLighting, installLighting, lightProfile} from './multiview-lighting.mjs';
 
@@ -267,7 +267,7 @@ async function start() {
   const center = new THREE.Vector3().fromArray(header.min).addScaledVector(group.scale,.5);
   const camera = new THREE.PerspectiveCamera(46,1,radius*.001,radius*60);
   const active = new Map();
-  let changed=true, plan, pending=0, last=performance.now(), problem='';
+  let changed=true, plan, pending=0, last=performance.now();
   orbit(camera, renderer, radius, () => { changed=true; });
 
   // Keep a per-tile iterator so L2 reuses the decoded parent. Load only
@@ -284,21 +284,53 @@ async function start() {
     const parts = [], images = new PatchPhotos(tile.levels,bindMaps);
     const photos = images.slots;
     function bindMaps() {
-      for (const [i,p] of parts.entries()) {
-        const base = {kind:'base',map:page.material.map};
-        const prior = i && photos[0] ? {kind:'fallback',map:photos[0].map} : base;
-        p.setMaps(photos[i] ? {kind:'detail',map:photos[i].map} : prior, prior);
-      }
+      // Both rungs carry the same tile-local chart IDs and base barycentrics.
+      // Use the atlas's own layout even when the slider or a delayed transfer
+      // has left the visible geometry at a different level.
+      const [coarse,fine] = photos;
+      const base = {kind:'base',map:page.material.map};
+      const lower = coarse ? {kind:'fallback',map:coarse.map} : base;
+      const source = fine ? {kind:'detail',map:fine.map} : lower;
+      const prior = fine && fine!==coarse ? lower : base;
+      for (const p of parts) p.setMaps(source,prior);
     }
-    let shown=0, parents;
-    const entry = {goal:0, photo:0, busy:false, failed:false};
-    entry.needsData = () => !entry.busy && !entry.failed && entry.goal &&
-      (parts.length<entry.goal || (entry.photo && !photos[entry.photo-1]));
+    function blendMaps(uniforms, phase) {
+      // The shader mixes base → coarse → fine. Divide out the share already
+      // taken by the final mix so simultaneous fades don't leak base color.
+      // Only the base ↔ L1 transition needs to expose the base photograph.
+      const [coarse,fine] = photos;
+      const overlap = coarse && fine && fine!==coarse;
+      const prior = overlap ? coarse.blend : 0;
+      const source = (fine ?? coarse)?.blend ?? 0;
+      const scale = phase/Math.max(1,source+prior);
+      const weight = source*scale;
+      uniforms.photoBlend.value = fine || coarse ? weight : 1;
+      uniforms.mvdParentBlend.value = overlap && weight<1 ? Math.min(1,prior*scale/(1-weight)) : 1;
+    }
+    let shown=0, parents, geometryError='';
+    const photoErrors = ['',''];
+    const entry = {goal:0, photo:0, busy:false};
+    function wantedPhoto() {
+      const n = entry.photo;
+      if (!n || !photoErrors[n-1]) return n;
+      // A failed fine image may still have a useful, cheaper coarse version.
+      // Never retry a failed range on every animation frame.
+      const coarse = tile.levels[0].texture, fine = tile.levels[1]?.texture;
+      return n===2 && coarse && !photoErrors[0] &&
+        coarse.width*coarse.height<=fine.width*fine.height ? 1 : 0;
+    }
+    const needsGeometry = () => parts.length<entry.goal && !geometryError;
+    entry.needsData = () => {
+      if (entry.busy || !entry.goal) return false;
+      const n = wantedPhoto();
+      return needsGeometry() || Boolean(parts.length && n && !photos[n-1]);
+    };
     entry.load = async () => {
       pending++;
       entry.busy = true;
+      const n = needsGeometry() ? 0 : wantedPhoto();
       try {
-        if (parts.length < entry.goal) {
+        if (!n) {
           if (!it) {
             it = client.refinements(tile.id,{gpu:true,gpuCompact:true,signal});
             if (parts.length) await it.next(); // L1 is still on the GPU.
@@ -309,9 +341,8 @@ async function start() {
               data.parents.length !== tile.baseTriangles ||
               parents && parents.some((p,i)=>p!==data.parents[i])) throw Error('Invalid detail ownership');
           parents = data.parents;
-          const spec = tile.levels[data.level-1];
           const part = createGpuPatch(THREE,data,{page, style, level:data.level,
-            texture:spec.texture, fallback:data.level===2 ? tile.levels[0].texture : null});
+            texture:tile.levels[1]?.texture, fallback:tile.levels[0].texture});
           installLighting(part.mesh.material,rig,page,'gpu');
           parts.push(part);
           group.add(part.mesh);
@@ -321,7 +352,6 @@ async function start() {
             it = null;
           }
         } else {
-          const n = entry.photo;
           const picture = await client.photo(tile.id,n,signal);
           if (signal.aborted) return;
           if (!picture || picture.level !== n) throw Error('Missing detail chart');
@@ -330,7 +360,12 @@ async function start() {
           images.install(n,map);
         }
       } catch (error) {
-        if (!signal.aborted) { entry.failed = true; problem = error.message; }
+        if (!signal.aborted) {
+          const message = error.message || 'Unable to load detail';
+          if (!n) geometryError = message;
+          else if (images.shared) photoErrors.fill(message);
+          else photoErrors[n-1] = message;
+        }
       } finally { entry.busy = false; pending--; }
     };
     entry.frame = dt => {
@@ -341,16 +376,19 @@ async function start() {
         if (level) parts[level-1].mesh.visible = true;
         shown = level;
       }
-      images.advance(entry.failed && !photos[entry.photo-1] ? 0 : entry.photo,dt,!reduced);
+      images.advance(wantedPhoto(),dt,!reduced);
       const current = parts[level-1];
       if (current) {
         current.uniforms.splitAmount.value = amount;
-        blendPhotos(current.uniforms,photos[level-1],level===2 ? photos[0] : null);
+        blendMaps(current.uniforms,level===1 ? amount : 1);
       }
       // The inspection slider only changes level. Camera movement can
       // also change the selected goal and release the fine GPU buffers.
-      if (entry.goal===1 && level<=1 && parts.length===2 && !entry.busy) parts.pop().dispose();
-      return {level, moving, count:current?.triangles ?? 0};
+      // A pending image belongs to the tile and can still bind to L1.
+      if (entry.goal===1 && level<=1 && parts.length===2) parts.pop().dispose();
+      const problem = (parts.length<entry.goal && geometryError) || photoErrors[entry.photo-1];
+      const fading = photos.some(photo=>photo && photo.blend<1);
+      return {level, moving:moving || fading, count:current?.triangles ?? 0, problem};
     };
     entry.dispose = () => {
       abort.abort();
@@ -379,11 +417,12 @@ async function start() {
       }
     }
     const count = [0,0,0];
-    let moving = 0;
+    let moving = 0, problem = '';
     for (const [id,t] of active) {
       const v = t.frame(dt);
       count[v.level] += v.count;
       moving += Number(v.moving);
+      if (v.problem) problem ||= v.problem;
       if (!t.goal && !v.level) { t.dispose(); active.delete(id); }
     }
     for (const page of pages) count[0] += page.flush();
@@ -399,7 +438,11 @@ async function start() {
     const message = problem || (pending ? 'Streaming nearby detail…' : moving ? 'Refining…' : 'Ready');
     if (status.textContent !== message) status.textContent=message;
     if (problem) status.dataset.error = '';
-    if (rig?.snapshot().shadowError) $('notice').textContent = 'Cast shadows unavailable';
+    else if ('error' in status.dataset) delete status.dataset.error;
+    if (rig) {
+      const notice = rig.snapshot().shadowError ? 'Cast shadows unavailable' : '';
+      if ($('notice').textContent !== notice) $('notice').textContent = notice;
+    }
     requestAnimationFrame(frame);
   }
   requestAnimationFrame(frame);

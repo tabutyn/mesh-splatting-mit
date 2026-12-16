@@ -64,3 +64,13 @@ jobs:
           'texture' in t['levels'][1] for t in m['tiles'])"
       - name: Check installed kernel sources
         run: python -c "from importlib.resources import files; assert all((files('meshsplat') / (name + '.cu')).is_file() for name in ('cuda', 'gpu_bake', 'gpu_geometry', 'stereo', 'detail', 'sky'))"
+      - name: Exercise WebGL2 and inspect the two-level demo in Chrome
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          npm ci --prefix tests/browser --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:MESHSPLAT_CHROME = Join-Path $env:ProgramFiles 'Google/Chrome/Application/chrome.exe'
+          $env:MESHSPLAT_THREE = (Resolve-Path tests/browser/node_modules/three/build).Path
+          $env:MESHSPLAT_DEMO = (Resolve-Path runs).Path
+          python -m pytest -q -s tests/test_gpu_mesh.py::test_webgl_vertex_pulling tests/test_inspector.py::test_inspector_browser

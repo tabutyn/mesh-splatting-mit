@@ -3,9 +3,11 @@
 from hashlib import sha256
 import http.client
 import json
+import os
 from pathlib import Path
 import runpy
 import struct
+import subprocess
 from threading import Thread
 
 import pytest
@@ -95,3 +97,22 @@ def test_rejects_mismatched_input_and_external_files(fixture):
     base.write_bytes(base.read_bytes()[:-1] + b"6")
     with pytest.raises(ValueError, match="manifest"):
         resources(*fixture[:3])
+
+
+def test_inspector_browser():
+    """Exercise the installed CLI's generated package and the real example server."""
+    demo = os.environ.get("MESHSPLAT_DEMO")
+    if not demo:
+        pytest.skip("Set MESHSPLAT_DEMO to the generated, lit two-level example")
+    root = Path(demo)
+    files = resources(root/"scene.mvm", root/"stream"/"manifest.json",
+                      Path(os.environ["MESHSPLAT_THREE"]), root/"scene.mvl")
+    script = Path(__file__).with_name("inspector-browser.mjs")
+    with serve(files) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            subprocess.run(["node", str(script), server.url], check=True, timeout=200)
+        finally:
+            server.shutdown()
+            thread.join()

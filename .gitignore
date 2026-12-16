@@ -3,6 +3,7 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 .pytest_cache/
+tests/browser/node_modules/
 .ruff_cache/
 build/
 dist/

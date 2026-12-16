@@ -68,7 +68,10 @@ the provenance of a package you received from someone else.
   a resident patch. Stop at 0 to see the base, 1 to see the first level,
   or 1.5 to see the second level halfway through its displacement.
   Return to 2 for automatic selection. A distant or unmeasured patch
-  can remain coarse at any setting.
+  can remain coarse at any setting. The slider controls geometry. Both
+  child levels use the best photo selected for the current camera, even
+  while the other level's geometry is visible. If a fine photo fails,
+  the viewer can still refine the geometry and use a coarser photo.
 - **Original texture** bypasses lighting. **Shadow reduced** applies the
   estimated inverse gain. **Directional sun** lights that surface from
   an adjustable direction, with an estimated correction for light already
@@ -84,3 +87,23 @@ scenes, move decoding to a [worker](streaming.md#browser-worker), add
 frustum culling, budget retained maps and pending uploads separately,
 and start with a preview. The example does not apply optional visibility
 masks. See [coverage handling](occlusion.md) for integrating those.
+
+## Run the optional browser checks
+
+Use the **generated demo** from the first section, including
+`runs/scene.mvl`. The controls test expects that scene's views and level
+changes. Keep private exports out of this test. From the repository root,
+install the test extra and the locked browser dependencies. Set
+`MESHSPLAT_CHROME` to your installed Chromium executable.
+
+```sh
+python -m pip install -e ".[test]"
+npm ci --prefix tests/browser --ignore-scripts --no-audit --no-fund
+export MESHSPLAT_CHROME=/path/to/chromium
+export MESHSPLAT_THREE="$PWD/tests/browser/node_modules/three/build"
+export MESHSPLAT_DEMO="$PWD/runs"
+python -m pytest -q -s tests/test_inspector.py tests/test_gpu_mesh.py
+```
+
+In PowerShell, set the three variables with `$env:MESHSPLAT_CHROME`,
+`$env:MESHSPLAT_THREE` and `$env:MESHSPLAT_DEMO` before running pytest.
