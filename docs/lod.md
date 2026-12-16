@@ -58,6 +58,15 @@ The two scales draw from the same GPU camera budget. Processing time
 and disk space can increase substantially. Compare held-out measurements
 before using these options for a new capture.
 
+To test a blurred or partially obstructed reference, add
+[`--alternate-primary`](detail.md#retrying-from-a-different-reference).
+For visible midpoints with unreliable endpoints, try
+[`--midpoint-consensus`](midpoint.md). Both options are off by default.
+They can be used independently. When combined, all full-profile estimates
+take precedence over direct midpoint proposals, including estimates of
+zero displacement. Compare each option on the same decoded parents and
+use held-out views to decide whether the new offsets improve agreement.
+
 The encoder reports which edges have calibrated support, how many actually
 moved, and how many corrections were suppressed to prevent inverted faces.
 It gives the cumulative triangle count and incremental compressed bytes for

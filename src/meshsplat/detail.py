@@ -272,10 +272,15 @@ def _frusta(bank, points):
     return np.flatnonzero((upper >= -1.e-5).all(axis=1) & overlap).astype(np.int32)
 
 
-def _choose(bank, points, normal, indices, width):
+def _choose(bank, points, normal, indices, width, *, exclude=None):
     """Greedy high-resolution anchor and angularly distinct triangulating baselines."""
     pick = np.full((len(points), width), -1, np.int32)
     rays = np.zeros((len(points), width, 3), np.float32)
+    if exclude is not None:
+        # Reject the failed primary and its neighbors from *both* roles.
+        # A second photo from the same optical center is not a new baseline.
+        blocked = _unit(points-bank.cameras[exclude, :3])
+        blocked[exclude < 0] = 0
     for column in range(width):
         top = np.zeros(len(points), np.float32)
         for i in indices:
@@ -293,6 +298,8 @@ def _choose(bank, points, normal, indices, width):
             valid = ((measured > 0) & (np.abs(measured-depth) <= .02*depth) &
                      (bank.luma[first + y.astype(int)*w + x.astype(int)] > 0))
             direction = _unit(viewing[ids])
+            if exclude is not None:
+                valid &= _dot(direction, blocked[ids]) < .9975
             cosine = -_dot(normal[ids], direction)
             valid &= cosine > .24
             score = cosine**2 * c[12] / depth
@@ -466,7 +473,7 @@ def _paired_curvature(matches, length, stats):
     return ids, offsets
 
 
-def _resolve(matches, length, choice, extend, extra, weight=1., paired=None):
+def _resolve(matches, length, choice, extend, extra, weight=1., paired=None, midpoint=None):
     """Try unused ranked baselines once, preserving every supported estimate."""
     offsets, reason = _combine(matches, length)
     first = matches.shape[1] + 1  # include the primary camera
@@ -485,7 +492,7 @@ def _resolve(matches, length, choice, extend, extra, weight=1., paired=None):
         offsets[rows] *= weight
         extra += (len(rows), np.count_nonzero(choice[rows, first:] >= 0),
                   np.count_nonzero(reason[rows] == 4), np.count_nonzero(offsets[rows]))
-        if paired is not None:
+        if paired is not None or midpoint is not None:
             profiles = np.full((len(matches), choice.shape[1]-1, 3), np.nan, matches.dtype)
             profiles[:, :first-1] = matches
             profiles[rows, first-1:] = tail
@@ -495,12 +502,25 @@ def _resolve(matches, length, choice, extend, extra, weight=1., paired=None):
         accepted = pending[selected]
         offsets[accepted] = delta
         reason[accepted] = 4
+    if midpoint is not None:
+        # Save proposals only. A full three-point measurement at a different
+        # scale or from another reference still has priority over these.
+        pending = np.flatnonzero(reason != 4)
+        if len(pending):
+            from .midpoint import recover_midpoints
+
+            selected, delta = recover_midpoints(profiles[pending], length[pending],
+                                                np.zeros(3, dtype=np.int64))
+            midpoint(pending[selected], delta)
     return offsets, reason
 
 
-def _cpu(bank, endpoints, normals, length, indices, width, primary, extra, weight, paired):
+def _cpu(bank, endpoints, normals, length, indices, width, primary, extra, weight, paired,
+         *, anchors=None, exclude=None, candidates=None):
     middle = endpoints.mean(axis=1)
-    choice = _choose(bank, middle, normals, indices, width)
+    choice = _choose(bank, middle, normals, indices, width, exclude=exclude)
+    if anchors is not None:
+        anchors[:] = choice[:, 0]
     displacement = np.zeros(len(length), np.float32)
     reason = np.zeros(len(length), np.uint8)
     usable = np.flatnonzero(choice[:, 2] >= 0)
@@ -519,8 +539,12 @@ def _cpu(bank, endpoints, normals, length, indices, width, primary, extra, weigh
             partners = np.column_stack((choice[idx, 0], choice[idx, primary:]))
             return _measure(bank, partners, endpoints[idx], normals[idx], length[idx])
 
+        def save(rows, values):
+            candidates[keep[rows]] = values
+
         displacement[keep], reason[keep] = _resolve(
-            matches, length[keep], choice[keep], extend, extra, weight, paired)
+            matches, length[keep], choice[keep], extend, extra, weight, paired,
+            save if candidates is not None else None)
     return displacement, reason
 
 
@@ -538,17 +562,22 @@ class PhotoDetail:
     """
 
     def __init__(self, bank, scale, offset, backend, camera_budget, max_views,
-                 fallback_views=None, fallback_weight=1., paired_curvature=False):
+                 fallback_views=None, fallback_weight=1., paired_curvature=False,
+                 alternate_primary=False, midpoint_consensus=False):
         self._bank = bank
         self.names = bank.names
         self.max_views = max_views
         self.fallback_views = fallback_views
         self.fallback_weight = fallback_weight
         self.paired_curvature = paired_curvature
+        self.alternate_primary = alternate_primary
+        self.midpoint_consensus = midpoint_consensus
         self.scale = scale
         self.offset = offset
         self.backend = backend
         self._counts = {}
+        self._alternate_counts = {}
+        self._midpoint_counts = {}
         self._higher = None
         self._device = _DeviceBank(bank, camera_budget) if backend == "cuda" else None
 
@@ -556,7 +585,8 @@ class PhotoDetail:
     def from_scene(cls, scene, depths, *, scale=1., offset=(0., 0., 0.), backend="cpu",
                    cache=None, max_image_size=None, min_confidence=.10, camera_budget=320 << 20,
                    max_views=7, photo_root=None, fallback_views=None, fallback_weight=1.,
-                   paired_curvature=False, fallback_photo_root=None, fallback_image_size=None):
+                   paired_curvature=False, fallback_photo_root=None, fallback_image_size=None,
+                   alternate_primary=False, midpoint_consensus=False):
         """Load calibrated photos and named camera-Z maps in a bounded working set.
 
         endpoints = training_coordinates * scale + offset. An optional cache
@@ -569,6 +599,10 @@ class PhotoDetail:
         per-baseline second differences for still unresolved edges.
         fallback_photo_root provides higher-resolution versions of the same
         views. Only unresolved edges enter this independent second search.
+        alternate_primary retries unresolved edges once at the finest scale,
+        removing the failed reference direction before selecting new cameras.
+        midpoint_consensus considers direct midpoint estimates only after
+        every enabled full-profile attempt has failed.
         """
         scale, offset = float(scale), np.asarray(offset, dtype=float)
         if backend not in ("cpu", "cuda"):
@@ -591,6 +625,10 @@ class PhotoDetail:
             raise ValueError("A nondefault fallback_weight requires fallback_views")
         if not isinstance(paired_curvature, bool):
             raise ValueError("Expected a boolean paired_curvature")
+        if not isinstance(alternate_primary, bool):
+            raise ValueError("Expected a boolean alternate_primary")
+        if not isinstance(midpoint_consensus, bool):
+            raise ValueError("Expected a boolean midpoint_consensus")
         if fallback_image_size is not None and (fallback_photo_root is None or
                 not isinstance(fallback_image_size, int) or fallback_image_size < 2):
             raise ValueError("A fallback image size >= 2 requires a fallback photo root")
@@ -614,7 +652,8 @@ class PhotoDetail:
                 primary_bytes = camera_budget * (w+4*z) // (w+h+4*(z+d))
             else:
                 primary_bytes = camera_budget
-            args = (max_views, fallback_views, float(fallback_weight), paired_curvature)
+            args = (max_views, fallback_views, float(fallback_weight), paired_curvature,
+                    alternate_primary, midpoint_consensus)
             field = cls(bank, scale, offset, backend, primary_bytes, *args)
             if higher is not None:
                 field._higher = PhotoDetail(higher, scale, offset, backend,
@@ -663,6 +702,15 @@ class PhotoDetail:
                     edges=int(high[:5].sum()) if high is not None else 0,
                     supported=int(high[4]) if high is not None else 0,
                     moved=int(high[5]) if high is not None else 0)
+            if self.alternate_primary:
+                provider = self._higher if self._higher is not None else self
+                counts = provider._alternate_counts.get(level, (0, 0, 0, 0))
+                report[str(level)]["alternate_primary"] = dict(
+                    zip(("edges", "eligible", "supported", "moved"), map(int, counts)))
+            if self.midpoint_consensus:
+                counts = self._midpoint_counts.get(level, (0, 0, 0))
+                report[str(level)]["midpoint_consensus"] = dict(
+                    zip(("pending", "selected", "moved"), map(int, counts)))
         return report
 
     def cameras(self, points, normals):
@@ -700,6 +748,9 @@ class PhotoDetail:
 
     def __call__(self, level, endpoints, normals, *, ids=None):
         """Return signed scalar offsets and a bool support mask for one edge batch."""
+        return self._evaluate(level, endpoints, normals, ids=ids)
+
+    def _evaluate(self, level, endpoints, normals, *, ids=None, candidates=None):
         if self._bank is None:
             raise RuntimeError("Photo detail provider is closed")
         if not isinstance(level, (int, np.integer)) or level < 1:
@@ -721,12 +772,20 @@ class PhotoDetail:
         lengths = np.linalg.norm(delta, axis=1)
         offsets = np.zeros(len(edges), dtype=float)
         reason = np.zeros(len(edges), np.uint8)
+        # A nested fine-scale evaluation only writes proposals back to the
+        # caller. NaN denotes no proposal. A measured zero is a valid result.
+        decide = self.midpoint_consensus and candidates is None
+        if decide:
+            candidates = np.full(len(edges), np.nan)
         # Bound the storage of the per-camera depth estimates even if the
         # caller requests substantially more views than the default.
         capacity = min(self.fallback_views or self.max_views, len(self.names))
         size = max(1, min(65536, 65536*7//capacity))
         extra = np.zeros(4, dtype=np.int64)
         paired = np.zeros(4, dtype=np.int64) if self.paired_curvature else None
+        alternate = self.alternate_primary and self._higher is None
+        if alternate:
+            retry = self._alternate_counts.setdefault(int(level), np.zeros(4, dtype=np.int64))
         for start in range(0, len(edges), size):
             batch = slice(start, start+size)
             segment = edges[batch]
@@ -736,18 +795,57 @@ class PhotoDetail:
             match = self._cuda if self.backend == "cuda" else _cpu
             width = min(capacity, len(views))
             primary = min(self.max_views, width)
-            off, reason[batch] = match(self._bank, segment, normals[batch], lengths[batch],
-                                       views, width, primary, extra, self.fallback_weight, paired)
+            anchors = np.empty(len(segment), np.int32) if alternate and len(views) >= 4 else None
+            proposals = candidates[batch] if candidates is not None else None
+            off, code = match(self._bank, segment, normals[batch], lengths[batch], views,
+                              width, primary, extra, self.fallback_weight, paired, anchors=anchors,
+                              candidates=proposals)
+            if anchors is not None:
+                # Start a fresh consensus with a different reference. Never
+                # merge votes or re-estimate a supported zero. All existing
+                # angular, mask, depth, resolution and matching gates apply.
+                rows = np.flatnonzero((code != 4) & (anchors >= 0))
+                if len(rows):
+                    other = np.full(len(rows), np.nan) if proposals is not None else None
+                    replacement, status = match(
+                        self._bank, segment[rows], normals[batch][rows], lengths[batch][rows],
+                        views, width, primary, np.zeros_like(extra), self.fallback_weight,
+                        np.zeros_like(paired) if paired is not None else None,
+                        exclude=anchors[rows], candidates=other)
+                    if other is not None:
+                        fill = ~np.isfinite(proposals[rows])
+                        proposals[rows[fill]] = other[fill]
+                    valid = status == 4
+                    accepted = rows[valid]
+                    off[accepted] = .5 * replacement[valid]
+                    code[accepted] = 4
+                    retry += (len(rows), np.count_nonzero(status >= 2), len(accepted),
+                              np.count_nonzero(off[accepted]))
+            reason[batch] = code
             offsets[batch] = off.astype(float)*self.scale
         if self._higher is not None:
             # A second scale has the same camera centers. Do not pool the
             # two sets of matches or count a single baseline twice.
             pending = np.flatnonzero(reason != 4)
             if len(pending):
-                found, valid = self._higher(level, world_edges[pending], world_normals[pending])
+                finer = np.full(len(pending), np.nan) if candidates is not None else None
+                found, valid = self._higher._evaluate(
+                    level, world_edges[pending], world_normals[pending], candidates=finer)
                 accepted = pending[valid]
                 offsets[accepted] = .5*found[valid]
                 reason[accepted] = 4
+                if finer is not None:
+                    use = np.isfinite(finer)
+                    candidates[pending[use]] = finer[use]
+        if decide:
+            pending = reason != 4
+            selected = pending & np.isfinite(candidates)
+            # Direct midpoint recovery already attenuates the correction.
+            # Apply the output coordinate conversion exactly once.
+            offsets[selected] = candidates[selected]*self.scale
+            reason[selected] = 4
+            total = self._midpoint_counts.setdefault(int(level), np.zeros(3, dtype=np.int64))
+            total += (pending.sum(), selected.sum(), np.count_nonzero(offsets[selected]))
         counts = self._counts.setdefault(int(level), np.zeros(15, dtype=float))
         counts[:5] += np.bincount(reason, minlength=5)
         counts[5] += np.count_nonzero(offsets)
@@ -757,7 +855,7 @@ class PhotoDetail:
             counts[11:] += paired
         return offsets, reason == 4
 
-    def _select_cuda(self, e, nn, indices, width):
+    def _select_cuda(self, e, nn, indices, width, *, exclude=None):
         """Iterate all candidates, even when the frustum exceeds the device cache."""
         from .cuda import cupy
         cp = cupy()
@@ -770,6 +868,8 @@ class PhotoDetail:
         # and retain just their visibility. Cap this workspace at 32 MiB.
         batch = n if len(indices) <= slots else max(1, (32 << 20)//len(indices))
         ids = cp.asarray(indices)
+        if exclude is not None:
+            blocked = cp.ascontiguousarray(cp.asarray(exclude, dtype=cp.int32))
         for lo in range(0, n, batch):
             rows = slice(lo, min(n, lo+batch))
             count = rows.stop-lo
@@ -787,22 +887,29 @@ class PhotoDetail:
                         ids[start:], visibility[start:]))
             _module().get_function("select_views")((blocks,), (128,), (
                 np.int32(count), e[rows], nn[rows], *views, np.int32(len(indices)), ids,
-                chosen[rows], code[rows], visibility, np.int32(width)))
+                chosen[rows], code[rows], visibility, np.int32(width),
+                blocked[rows] if exclude is not None else np.uint64(0)))
             del visibility
         return chosen, code
 
-    def _cuda(self, bank, edges, normals, lengths, indices, width, primary, extra, weight, paired):
+    def _cuda(self, bank, edges, normals, lengths, indices, width, primary, extra, weight, paired,
+              *, anchors=None, exclude=None, candidates=None):
         from .cuda import cupy
         cp = cupy()
         n = len(edges)
         e, nn = cp.asarray(edges), cp.asarray(normals)
-        chosen, code = self._select_cuda(e, nn, indices, width)
+        chosen, code = self._select_cuda(e, nn, indices, width, exclude=exclude)
         observed = cp.full((n, width-1, 3), cp.nan, dtype=cp.float32)
         reason = code.get()
         good = reason == 2
         host_ids = chosen.get()
+        if anchors is not None:
+            anchors[:] = host_ids[:, 0]
         self._measure_cuda(e, nn, chosen, code, observed, host_ids, good, 1, primary)
         matches = observed[:, :primary-1].get()[good]
+
+        def save(rows, values):
+            candidates[np.flatnonzero(good)[rows]] = values
 
         def extend(rows):
             active = np.flatnonzero(good)[rows]
@@ -816,7 +923,8 @@ class PhotoDetail:
 
         offsets = np.zeros(n, dtype=np.float32)
         offsets[good], reason[good] = _resolve(
-            matches, lengths[good], host_ids[good], extend, extra, weight, paired)
+            matches, lengths[good], host_ids[good], extend, extra, weight, paired,
+            save if candidates is not None else None)
         return offsets, reason
 
     def _measure_cuda(self, e, nn, chosen, code, observed, host_ids, good, first, last):

@@ -18,16 +18,14 @@ npm install --prefix build/inspector --ignore-scripts --no-save --package-lock=f
 
 Run the [two-level demo commands](lod.md#try-both-levels-without-a-dataset)
 inside a fresh `runs` directory. Return to the repository root to
-estimate the lighting and launch the inspector.
+launch the inspector with the original texture.
 
 ```sh
-meshsplat-relight runs/scene.mvm --out runs/scene.mvl
-python examples/inspect_mesh.py runs/scene.mvm runs/stream/manifest.json --light runs/scene.mvl --three build/inspector/node_modules/three/build
+python examples/inspect_mesh.py runs/scene.mvm runs/stream/manifest.json --three build/inspector/node_modules/three/build
 ```
 
 Open the printed loopback URL in a WebGL2 browser. Stop the local server
-with Ctrl+C. The generated scene exercises all the transitions. Its small
-set of synthetic photographs may yield a fallback illumination profile.
+with Ctrl+C. The generated scene exercises both geometry transitions.
 It is useful for checking the controls and data flow. Use a real survey
 with calibrated camera poses to assess photometric accuracy.
 
@@ -37,8 +35,8 @@ Pass a textured `.mvm`, its MVD1 manifest, and the directory containing
 `three.module.js` and `three.core.js`. Both `meshsplat-lod encode` and
 `meshsplat-photos pack` write usable manifests. Keep the corresponding
 `.bin` bundles next to the selected manifest. Use the packed version for
-finer photographs. The optional `--light` path requires its adjacent
-`.mvl.json` descriptor. Omit it to inspect the original texture alone.
+finer photographs. The experimental `--light` path requires its adjacent
+`.mvl.json` descriptor. Leave it off for photographic comparisons.
 
 The server binds to 127.0.0.1, chooses a free port by default and prints
 a fresh URL for each session. It serves the chosen package, local viewer
@@ -90,8 +88,9 @@ masks. See [coverage handling](occlusion.md) for integrating those.
 
 ## Run the optional browser checks
 
-Use the **generated demo** from the first section, including
-`runs/scene.mvl`. The controls test expects that scene's views and level
+Use the **generated demo** from the first section. Generate the additional
+test fixture with `meshsplat-relight runs/scene.mvm --out runs/scene.mvl`.
+The controls test expects that scene's views and level
 changes. Keep private exports out of this test. From the repository root,
 install the test extra and the locked browser dependencies. Set
 `MESHSPLAT_CHROME` to your installed Chromium executable.

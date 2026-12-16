@@ -665,10 +665,12 @@ def test_lod_cli_triangulates_a_photographed_ridge(tmp_path, capsys):
     surface.textures = [Image.new("RGB", (w, h)) for _, _, w, h in surface.charts()]
     pack(surface, base)
     main(["encode", str(base), str(scene), str(depths), "--max-views", "3", "--fallback-views", "5",
-          "--fallback-weight", "0.5",
+          "--fallback-weight", "0.5", "--alternate-primary", "--midpoint-consensus",
           "--photo-root", str(scene), "--cache", str(tmp_path / "cache"), "--out", str(out)])
     report = json.loads(capsys.readouterr().out)
     assert "fallback" in report["observations"]["1"]
+    assert "alternate_primary" in report["observations"]["1"]
+    assert "midpoint_consensus" in report["observations"]["1"]
     main(["verify", str(base), str(out / "manifest.json")])
     report = json.loads(capsys.readouterr().out)
     assert report["levels"][0]["movedEdges"] >= 8

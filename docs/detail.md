@@ -147,10 +147,58 @@ The factor multiplies any gain from a paired or additional-camera pass.
 The top-level counts include each edge once. The `higher_resolution`
 breakdown counts edges sent to the second scale, newly supported edges
 and new nonzero displacements. The `fallback` and `paired_curvature`
-breakdowns describe the first scale. For equal input endpoints the second
-scale cannot change an existing measurement. Changing level one can
+breakdowns describe the first reference at the first scale. For equal input
+endpoints the second scale cannot change an existing measurement. Changing level one can
 change the positions and normals queried at level two, so always measure
 level two again on the decoded parent.
+
+## Retrying from a different reference
+
+With `alternate_primary=True` or `--alternate-primary`, an unresolved edge
+can try one new reference at the finest configured image scale. A camera
+with a good viewing angle can still have a blurred or obstructed patch.
+Simply adding more partners to that reference may leave every match
+inconclusive.
+
+The retry requires a previous reference and at least four cameras in the
+batch's candidate set. At the edge midpoint it excludes the failed reference
+at that scale and all directions with a dot product of 0.9975 or greater
+against its viewing ray (about 4.05 degrees of separation or less). This
+exclusion applies to the new reference and its partners. It also excludes
+other images taken from the same optical center. The matcher ranks cameras
+again and applies the usual mask, depth, resolution, angular and matching
+tests relative to the new reference. Previously accepted edges, including
+measured zeros, are final.
+
+The new consensus never pools observations from different reference
+images. The two attempts can share some partner images, so their results
+are correlated. The encoder halves newly recovered profile offsets after
+the normal confidence weighting. When higher-resolution photos are enabled,
+their existing factor of 0.5 also applies to these offsets. The same camera
+cache is reused. Extra ranking and image warps can increase runtime.
+
+The `alternate_primary` statistics count edges reranked (`edges`), those
+passing the new camera and resolution gates (`eligible`), newly supported
+profiles (`supported`) and nonzero corrections before encoding (`moved`).
+When a second scale is configured these recoveries are also included in
+`higher_resolution`. Do not add overlapping counts.
+
+## When endpoints are obscured
+
+The optional [midpoint consensus](midpoint.md) pass can estimate a center
+whose endpoint patches fail. Set `midpoint_consensus=True` or
+`--midpoint-consensus`. Each reference and scale proposes a correction
+separately. Only edges left unresolved by **all** complete-profile searches
+can use these proposals. Prefer the finer scale, then the original reference
+within that scale. A direct midpoint proposal already includes its own
+attenuation and receives no extra scale or reference discount.
+
+In `midpoint_consensus`, `pending` counts all still-unresolved edges before
+this decision, including those with too little evidence for a proposal.
+`selected` counts accepted proposals and `moved` counts their nonzero
+offsets before quantization. These are included once in the main totals.
+
+## Assessing additional measurements
 
 Before selecting these options, reserve a group of cameras, including
 their optical-center aliases, before ranking. Compare the new offsets
@@ -182,6 +230,9 @@ outlier views, repeated camera centers, masked and occluded areas, and
 identical CUDA results under different cache budgets. Real imagery can
 contain moving vegetation, changing light, glare, or registration errors.
 Cross-check additional views when assessing a new capture.
+Each correction moves an existing shared edge midpoint along its normal.
+It can restore surface relief on a canopy. It cannot create a disconnected
+branch, a new gap in the silhouette or an additional surface layer.
 
 ## Resource use
 

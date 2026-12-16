@@ -74,7 +74,9 @@ group for depth conflicts, optionally excluding the cameras used for fitting.
 For close-range views, [MVD1 streaming](docs/lod.md) adds
 two levels of measured edge displacement in independently downloadable
 patches. Optional [photo tiles](docs/photos.md) provide sharper image
-samples where the source photographs support them. The
+samples where the source photographs support them. For partially occluded
+surfaces, try [a second reference and midpoint consensus](docs/midpoint.md)
+and check the added displacements against held-out cameras. The
 [streaming example](docs/streaming.md) decodes a nearby patch over HTTPS
 and can stop after the first refinement. The same reader also accepts a
 custom object store or in-memory transport. A [JavaScript reader](web/stream.mjs)
@@ -87,11 +89,11 @@ To try both levels on a generated scene, follow the
 The [camera selection example](docs/lod.md#choose-detail-from-a-perspective-camera)
 limits nearby triangle and texture residency as the camera moves.
 
-## Inspect and relight a streamed mesh
+## Inspect a streamed mesh
 
 The [local inspector](docs/inspector.md) opens your own package in a
 browser. Orbit the model, inspect wire edges and displaced vertices,
-pause either transition and rotate the sun. The example uses the
+and pause either transition. The example uses the
 same public modules that applications can import directly.
 
 The [WebGL2 adapter](docs/gpu-mesh.md) constructs each new vertex from its
@@ -101,20 +103,9 @@ shows the triangles actually submitted for drawing. Optional dots mark
 vertices with nonzero displacement. The compact mode avoids unnecessary
 splits in planar parts of the finest level.
 
-For a photographed outdoor mesh, estimate the light already in the images
-before adding a new sun. With the demo outputs above, run
-
-```sh
-python -m pip install -e ".[cpu]"
-meshsplat-webmesh runs/fused/mesh.npz runs/textured --predict --out runs/scene.mvm
-meshsplat-relight runs/scene.mvm --out runs/scene.mvl --report runs/lighting.json
-```
-
-The [lighting guide](docs/illumination.md) covers capture groups, known sun
-directions, color correction, CPU and CUDA visibility tracing, and the
-limitations of estimating reflectance from photographs. The [browser
-example](docs/browser-lighting.md) shows how to switch between the original
-colors, reduced shadows and a movable directional light. A separate
+Use the original texture for photographic comparisons. The experimental
+[lighting estimator](docs/illumination.md) can leave cast shadows in the
+texture, especially on steep or partially occluded surfaces. A separate
 [multiview occlusion check](docs/occlusion.md) can identify faces that
 obstruct a better-supported surface while preserving the source files.
 

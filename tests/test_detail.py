@@ -479,3 +479,156 @@ def test_invalid_secondary_image_settings_do_not_leak_scratch(tmp_path):
     assert not list(cache.iterdir())
     with pytest.raises(ValueError, match="paired_curvature"):
         PhotoDetail.from_scene(tmp_path, depths, paired_curvature="yes")
+    with pytest.raises(ValueError, match="alternate_primary"):
+        PhotoDetail.from_scene(tmp_path, depths, alternate_primary="yes")
+    with pytest.raises(ValueError, match="midpoint_consensus"):
+        PhotoDetail.from_scene(tmp_path, depths, midpoint_consensus="yes")
+
+
+@pytest.mark.parametrize("relief", [.06, -.06, 0.])
+def test_alternate_primary_recovers_occluded_reference_only_where_needed(tmp_path, backend, relief):
+    # The central view has the best incidence but loses all texture in a
+    # band. A nearby repeated view must not act as the alternate primary.
+    eyes = (-.84, -.66, -.38, 0., .01, .31, .53, .76)
+    depths = _scene(tmp_path, relief=relief, eyes=eyes)
+    for i in (3, 4):
+        path = tmp_path / "images" / f"{i}.png"
+        with Image.open(path) as image:
+            pixels = np.array(image)
+        pixels[:77] = 125
+        Image.fromarray(pixels).save(path)
+    edges, normals = _edges(71)
+    options = dict(backend=backend, max_views=4, fallback_views=7,
+                   paired_curvature=True, camera_budget=3*288*154*2)
+    with PhotoDetail.from_scene(tmp_path, depths, **options) as provider:
+        old, known = provider(1, edges, normals)
+        assert "alternate_primary" not in provider.stats()["1"]
+    with PhotoDetail.from_scene(tmp_path, depths, **options, alternate_primary=True) as provider:
+        offset, observed = provider(1, edges, normals)
+        repeat, seen = provider(2, edges[::-1, ::-1], normals[::-1])
+        report = provider.stats()["1"]
+    np.testing.assert_array_equal(repeat[::-1], offset)
+    np.testing.assert_array_equal(seen[::-1], observed)
+    np.testing.assert_array_equal(offset[known], old[known])
+    assert known.sum() > 15 and observed[known].all()
+    rescued = observed & ~known
+    assert rescued.sum() > 15
+    stats = report["alternate_primary"]
+    assert stats["edges"] == (~known).sum()
+    assert stats["eligible"] >= stats["supported"] == rescued.sum()
+    assert stats["moved"] == np.count_nonzero(offset[rescued])
+    assert report["supported"] == observed.sum()
+    assert report["moved"] == np.count_nonzero(offset)
+    if relief:
+        assert np.all(offset[rescued]*relief >= 0)
+        assert np.median(np.abs(offset[rescued]-.5*relief)) < .01
+    else:
+        assert not offset[rescued].any()
+
+
+def test_alternate_primary_rejects_aliases_and_insufficient_independent_views(tmp_path, backend):
+    # Excluding the failed center and its neighbors leaves only two
+    # directions. Neither the old reference nor its aliases can vote.
+    depths = _scene(tmp_path, eyes=(0., 0., .04, -.8, .68))
+    Image.new("L", (288, 154), 125).save(tmp_path / "images" / "0.png")
+    edges, normals = _edges()
+    with PhotoDetail.from_scene(tmp_path, depths, backend=backend, alternate_primary=True) as field:
+        offset, observed = field(1, edges, normals)
+        assert not observed.any() and not offset.any()
+        assert field.stats()["1"]["alternate_primary"] == {
+            "edges": len(edges), "eligible": 0, "supported": 0, "moved": 0}
+
+
+@pytest.mark.parametrize("relief", [.06, -.06, 0.])
+def test_midpoints_use_extra_baselines_when_endpoint_masks_fail(tmp_path, backend, relief):
+    eyes = (-.84, -.66, -.38, 0., .31, .53, .76)
+    depths = _scene(tmp_path, relief=relief, eyes=eyes)
+    # Each camera sees the center of the curve but not either endpoint.
+    for i, eye in enumerate(eyes):
+        x = 144 - 225*eye/3
+        mask = np.abs(np.arange(288)+.5-x) < 11
+        Image.fromarray(np.broadcast_to(mask.astype("u1")*255, (154, 288))).save(
+            tmp_path / "masks" / f"{i}.png")
+    edges, normals = _edges(64)
+    options = dict(backend=backend, max_views=3, fallback_views=7,
+                   paired_curvature=True, alternate_primary=True, camera_budget=3*288*154*2)
+    with PhotoDetail.from_scene(tmp_path, depths, **options) as provider:
+        assert not provider(1, edges, normals)[1].any()
+        assert "midpoint_consensus" not in provider.stats()["1"]
+    with PhotoDetail.from_scene(tmp_path, depths, **options, midpoint_consensus=True) as provider:
+        delta, seen = provider(1, edges, normals)
+        report = provider.stats()["1"]
+    assert report["midpoint_consensus"] == {
+        "pending": len(edges), "selected": int(seen.sum()), "moved": int(np.count_nonzero(delta))}
+    assert report["supported"] == seen.sum()
+    assert report["alternate_primary"]["supported"] == 0
+    if relief:
+        assert seen.mean() > .65
+        assert np.all(delta[seen]*relief > 0)
+        assert np.median(np.abs(delta[seen]-.7*relief)) < .009
+    else:
+        assert not seen.any() and not delta.any()
+
+
+def test_midpoint_precedence_and_units_with_all_retries(tmp_path, monkeypatch):
+    # Give each of the six edges a different winning evidence source. A
+    # deferred candidate must not change which edges reach the later passes.
+    depths = _scene(tmp_path, eyes=(-.84, -.66, -.38, 0., .31, .53, .76))
+    edges, normals = _edges(6)
+    calls = []
+
+    def match(bank, segment, norm, lengths, views, width, primary, extra, weight, paired,
+              *, anchors=None, exclude=None, candidates=None):
+        n = len(segment)
+        calls.append(n)
+        code = np.full(n, 2, np.uint8)
+        result = np.zeros(n)
+        code[0] = 4
+        if bank.layout[0, 1] == 144:
+            # First measurement is a supported zero, with low-resolution
+            # midpoint proposals for all remaining rows.
+            candidates[1:] = .011
+        elif exclude is None:
+            anchors[:] = 3
+            result[0] = .08
+            candidates[1:3] = .022
+        else:
+            assert (exclude == 3).all()
+            result[0] = .08
+            candidates[1:3] = .033
+        return result, code
+
+    monkeypatch.setattr("meshsplat.detail._cpu", match)
+    with PhotoDetail.from_scene(tmp_path, depths, scale=10., max_image_size=144,
+                                fallback_photo_root=tmp_path, fallback_image_size=288,
+                                alternate_primary=True, midpoint_consensus=True) as provider:
+        delta, seen = provider(1, 10*edges, normals)
+        stats = provider.stats()["1"]
+    assert calls == [6, 5, 4]
+    assert seen.all()
+    np.testing.assert_allclose(delta, 10*np.array([0., .04, .02, .022, .033, .011]))
+    assert stats["midpoint_consensus"] == {"pending": 3, "selected": 3, "moved": 3}
+    assert stats["alternate_primary"] == {"edges": 4, "eligible": 4, "supported": 1, "moved": 1}
+    assert stats["higher_resolution"]["supported"] == 2
+
+
+def test_midpoint_votes_are_never_pooled_across_scales(tmp_path, backend):
+    # Even two successful matches at both image sizes are only two physical
+    # baselines. A missing endpoint prevents ordinary curvature recovery.
+    eyes = (-.72, 0., .68)
+    depths = _scene(tmp_path, eyes=eyes)
+    for i, eye in enumerate(eyes):
+        x = 144 - 225*eye/3
+        mask = np.abs(np.arange(288)+.5-x) < 11
+        Image.fromarray(np.broadcast_to(mask.astype("u1")*255, (154, 288))).save(
+            tmp_path / "masks" / f"{i}.png")
+    edges, normals = _edges()
+    with PhotoDetail.from_scene(tmp_path, depths, backend=backend, max_image_size=144,
+                                fallback_photo_root=tmp_path, midpoint_consensus=True,
+                                alternate_primary=True) as provider:
+        delta, seen = provider(2, edges, normals)
+        stats = provider.stats()["2"]
+    assert not seen.any() and not delta.any()
+    assert stats["higher_resolution"]["edges"] == len(edges)
+    assert stats["alternate_primary"]["edges"] == 0
+    assert stats["midpoint_consensus"] == {"pending": len(edges), "selected": 0, "moved": 0}

@@ -63,12 +63,14 @@ extern "C" __global__ void cache_visibility(
 extern "C" __global__ void select_views(
     int n, const float3 *edges, const float3 *normals, const Camera *cams, const Image *layout,
     const Byte *luma, const float *depth, int candidates, const int *indices, int *chosen,
-    Byte *code, const Byte *mask, int width) {
+    Byte *code, const Byte *mask, int width, const int *exclude) {
     int i = blockIdx.x*blockDim.x + threadIdx.x;
     if (i >= n) return;
     code[i] = 0;
     float3 a = edges[2*i], b = edges[2*i+1], m = mul(add(a,b), .5f);
     float3 normal = normals[i];
+    float3 blocked = make_float3(0.f,0.f,0.f);
+    if (exclude && exclude[i]>=0) blocked = unit(sub(m,cams[exclude[i]].center));
     for (int j=0; j<width; ++j) {
         if (j && chosen[width*i+j-1]<0) break;
         float3 ref;
@@ -84,6 +86,7 @@ extern "C" __global__ void select_views(
             float3 h = project(c,d);
             if (!mask && !inside(h,img)) continue;
             float3 dir = unit(d);
+            if (exclude && dot3(dir,blocked)>=.9975f) continue;
             float cosine = -dot3(dir,normal);
             if (cosine <= .24f) continue;
             float score = cosine*cosine*c.focal/h.z;
