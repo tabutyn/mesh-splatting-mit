@@ -58,12 +58,43 @@ class Pairs:
         raise ValueError(f"No overlapping distinct camera for {self.frames[i].name}")
 
 
+def _image_names(path):
+    """Accept relative image names, one per line, or a JSON list/mapping."""
+    raw = path.read_text(encoding="utf-8-sig")
+    if path.suffix.lower() == ".json":
+        names = json.loads(raw)
+        if isinstance(names, dict):
+            names = list(names.values())
+        if not isinstance(names, list) or not all(isinstance(n, str) and n for n in names):
+            raise ValueError(f"Expected a JSON list or mapping of image names in {path}")
+        return set(names)
+    return {line.strip() for line in raw.splitlines() if line.strip()}
+
+
 def sweep(scene: Path, output: Path, *, max_side=512, planes=128, supports=4,
-          backend="cpu", use_masks=True):
-    """Write one atomic, named depth/confidence pair for every sorted input view."""
+          backend="cpu", use_masks=True, exclude=(), references=None):
+    """Write named depths for selected references, drawing supports from training views.
+
+    Exclusions apply to both reference and support cameras. Archive indices
+    always refer to the original name-sorted scene, even for partial sweeps.
+    """
     if min(max_side, supports) < 1:
         raise ValueError("Use positive image size and support count")
-    frames, points = read_scene(scene)
+    original, points = read_scene(scene)
+    names = {f.name for f in original}
+    exclude = {exclude} if isinstance(exclude, str) else set(exclude)
+    if references is None:
+        references = names-exclude
+    else:
+        references = {references} if isinstance(references, str) else set(references)
+    if (exclude | references) - names:
+        raise ValueError("Unknown camera in reference or exclusion list")
+    if exclude & references:
+        raise ValueError("A reference camera cannot also be excluded")
+    if not references:
+        raise ValueError("Expected at least one reference image")
+    source_ids = np.array([i for i, f in enumerate(original) if f.name not in exclude], np.int32)
+    frames = [original[i] for i in source_ids]
     pairs = Pairs(frames, points)
     output.mkdir(parents=True, exist_ok=True)
     if any(output.glob("*.npz")) or (output / "depths.json").exists():
@@ -76,24 +107,29 @@ def sweep(scene: Path, output: Path, *, max_side=512, planes=128, supports=4,
     start = time.perf_counter()
     rows = []
     for i, frame in enumerate(frames):
+        if frame.name not in references:
+            continue
         indices, near, far = pairs.select(i, supports)
         reference = load(i)
         others = [load(int(j)) for j in indices]
         depth, confidence = estimate(reference, others, near, far, planes=planes, backend=backend)
-        path = output / f"{i:06d}.npz"
+        path = output / f"{source_ids[i]:06d}.npz"
         temporary = path.with_suffix(".part")
         with temporary.open("wb") as stream:
             np.savez(stream, name=frame.name, depth=depth, confidence=confidence,
-                     neighbors=[v.name for v in others], neighbor_indices=indices.astype(np.int32),
+                     neighbors=[v.name for v in others], neighbor_indices=source_ids[indices],
                      near=near, far=far)
         temporary.replace(path)
-        rows.append(dict(name=frame.name, file=path.name, supports=indices.tolist(),
+        rows.append(dict(name=frame.name, file=path.name, supports=source_ids[indices].tolist(),
+                         neighbors=[v.name for v in others],
                          valid=int(np.count_nonzero(depth)), pixels=depth.size,
                          near=near, far=far))
-        if i == 0 or (i+1) % 50 == 0 or i+1 == len(frames):
-            print(f"Depth {i+1}/{len(frames)} in {time.perf_counter()-start:.1f}s", flush=True)
+        if len(rows) in (1, 5, len(references)) or len(rows) % 25 == 0:
+            print(f"Depth {len(rows)}/{len(references)} in {time.perf_counter()-start:.1f}s",
+                  flush=True)
     summary = dict(max_side=max_side, backend=backend, planes=planes, supports=supports,
-                   use_masks=use_masks, seconds=time.perf_counter()-start, frames=rows)
+                   use_masks=use_masks, seconds=time.perf_counter()-start, frames=rows,
+                   excluded=sorted(exclude), training_views=len(frames))
     (output / "depths.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     return summary
 
@@ -107,10 +143,16 @@ def main():
     p.add_argument("--supports", type=int, default=4)
     p.add_argument("--backend", choices=["cpu", "cuda"], default="cpu")
     p.add_argument("--no-masks", action="store_true")
+    p.add_argument("--exclude-file", type=Path,
+                   help="Exclude named cameras from both references and stereo supports")
+    p.add_argument("--reference-file", type=Path,
+                   help="Only reconstruct listed images (one name per line or JSON list/mapping)")
     args = p.parse_args()
     try:
         sweep(args.scene, args.out, max_side=args.max_side, planes=args.planes,
-              supports=args.supports, backend=args.backend, use_masks=not args.no_masks)
+              supports=args.supports, backend=args.backend, use_masks=not args.no_masks,
+              exclude=_image_names(args.exclude_file) if args.exclude_file else (),
+              references=_image_names(args.reference_file) if args.reference_file else None)
     except (OSError, ValueError, RuntimeError) as e:
         p.error(str(e))
 

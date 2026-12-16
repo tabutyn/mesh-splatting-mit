@@ -10,11 +10,12 @@ from threading import Thread
 import pytest
 
 
-def test_gpu_topology():
+@pytest.mark.parametrize("script", ["gpu-topology.mjs", "edit-view.mjs"])
+def test_gpu_topology(script):
     node = shutil.which("node")
     if not node or int(subprocess.check_output([node, "-p", "process.versions.node.split('.')[0]"])) < 22:
         pytest.skip("Node 22+ required for the JS tests")
-    subprocess.run([node, str(Path(__file__).with_name("gpu-topology.mjs"))], check=True, timeout=30)
+    subprocess.run([node, str(Path(__file__).with_name(script))], check=True, timeout=30)
 
 
 def test_webgl_vertex_pulling(tmp_path):
@@ -29,7 +30,7 @@ def test_webgl_vertex_pulling(tmp_path):
         "/three.core.js": Path(three)/"three.core.js",
     }
     for name in ("multiview-gpu", "multiview-gpu-data", "multiview-lighting", "multiview-refinement-codec",
-                 "multiview-transition", "multiview-visibility"):
+                 "multiview-transition", "multiview-visibility", "multiview-edit-view"):
         files[f"/{name}.mjs"] = web/f"{name}.mjs"
     page = b'<!doctype html><body>Starting<script type="module" src="/test.mjs"></script>'
 

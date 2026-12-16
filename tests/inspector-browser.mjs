@@ -55,6 +55,21 @@ try {
   assert.ok(initial.fine>0);
   const loaded = ranges.length;
   assert.ok(ranges.some(x => x.startsWith('geometry-')) && ranges.some(x => x.startsWith('photo-')));
+  if (process.argv[3]==='edits') {
+    assert.ok(ranges.some(x=>x.startsWith('topology/')));
+    assert.ok(await byId('edits').isVisible());
+    await byId('editColors').check();
+    await byId('wire').check();
+    for (const value of ['0','55','100']) {
+      await byId('editPhase').fill(value);
+      assert.equal(await byId('editPercent').textContent(),value+'%');
+      assert.deepEqual(await ready(),initial);
+    }
+    assert.ok((await position(1)).fine===0);
+    assert.deepEqual(await position(2),initial);
+    assert.equal(ranges.length,loaded);
+    assert.deepEqual(errors,[]);
+  } else {
   await byId('wire').check();
   await byId('moved').check();
   await byId('area').check();
@@ -107,6 +122,7 @@ try {
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth<=innerWidth),true);
   assert.deepEqual(errors,[]);
   console.log('Verified inspector triangles', [base.total,mid.total,initial.total], 'ranges',loaded);
+  }
 } finally {
   await browser.close();
 }

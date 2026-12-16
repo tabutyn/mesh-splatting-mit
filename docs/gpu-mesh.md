@@ -303,12 +303,95 @@ uses one vertex sampler and up to three fragment samplers before lighting.
 At most 131,072 triangles are issued per draw. The record texture is
 bounded by 512 × 1024 texels.
 
+## Reversible MVD2 edits
+
+Load the [edit view](../web/multiview-edit-view.mjs) only when the host
+advertises [MVD2 batches](edit-codec.md) for a nearby tile. The renderer
+requires WebGL2 and two vertex texture samplers. Decode the parent with
+`gpu: true, gpuCompact: false`. Edit IDs refer to the original L2 face
+ordinals. A compact draw can omit some of those faces.
+
+Use the authenticated MVD1 client to open the optional index. The host
+supplies its exact bytes, its trusted descriptor and a separate range
+reader for the edit directory. The reader accepts a file name, offset,
+byte count, total file length and abort signal, and returns a
+`Uint8Array`. The example assumes `parts[1]` is the live L2 patch above.
+
+```js
+const {createEditView} = await import("./web/multiview-edit-view.mjs");
+const source = await client.openEdits(indexBytes, descriptor, readEditRange);
+const row = source.index.tiles.find(item => item.id === tile.id);
+const views = new Map();
+const showConfidence = {value: 0};
+
+for await (const item of source.edits(tile.id, {signal})) {
+  signal.throwIfAborted();
+  if (item.fine) {
+    const view = views.get(item.index);
+    view.installPrecision(item.batch, item.step);
+    renderer.initTexture(view.records);
+    // The frame loop can now advance view.setPrecision(t) from 0 to 1.
+    continue;
+  }
+  const view = createEditView(THREE, parts[1], item.batch, {
+    step: item.step, extent: header.extent, showConfidence,
+    precision: Boolean(row.batches[item.index].fine),
+    maxTextureSize: renderer.capabilities.maxTextureSize,
+  });
+  try {
+    renderer.initTexture(view.records);
+    views.set(item.index, view);
+  } catch (error) {
+    view.dispose();
+    throw error;
+  }
+}
+```
+
+Advance each view with `view.setAmount(t)` in the frame loop as it
+becomes available. Hold the original patch at its completed L2 position
+while any edit amount is positive. At zero, the parent owns the entire
+original draw. At positive amounts the view synchronously removes the
+affected face IDs and draws the new shape from its barycentric anchors.
+For a removal without replacement, the old triangles shrink around their
+centroids and disappear at one. Multiple edits can reverse independently
+as long as they remove disjoint faces. The host's existing mask still
+applies to the source face for each emitted triangle.
+
+Use a smooth clock such as `t = u*u*(3 - 2*u)` for a linear cursor
+`u` between zero and one. On retreat, reverse from the current cursor,
+return every edit to zero and then move the L2 clock toward L1. Dispose
+each view before dropping the parent. Abort stale range requests when
+changing tiles. An invalid or late enhancement can be dropped while the
+last complete draw remains visible.
+
+The shader samples the original photo charts and blends measured sRGB
+colors in linear space by confidence. Stationary corners keep their
+original texture. The optional `photoWeight` scales the measured color
+contribution from zero to one. Setting `showConfidence.value = 1` tints
+low-confidence faces orange, high-confidence faces green and retiring
+faces pink. Wireframe, displaced-vertex and area controls share the
+parent's uniforms. A confidence value describes the supplied observations
+and cannot establish that a surface is correct.
+
+Each new face and each shared vertex use two RGBA32UI texels, or 32
+bytes each, plus final row padding. The optional precision layer stores
+two bits per axis in a spare word of the vertex record. The shader
+interpolates the signed corrections at one quarter of the coarse step.
+It needs no second position buffer. A standalone removal stores four
+face IDs per texel. Sum `view.bytes` across batches and add
+`view.sharedBytes` once per parent for the original and filtered draw
+indices. Add `view.deltaTriangles` to the original submitted face count
+to track the current draw. These estimates exclude host-side arrays,
+material overhead and driver allocations.
+
 ## Validate locally
 
 Run `pytest tests/test_browser_stream.py tests/test_gpu_mesh.py` with
 Node 22 or later. The tests cover both base encodings, all edge split
 patterns, transfer detachment, folds, shared boundaries and compact
-equivalence. The optional WebGL2 test also needs `MESHSPLAT_CHROME`
+equivalence. The edit tests cover disjoint claims, masked faces, exact
+rollback and the packed precision layer. The optional WebGL2 test also needs `MESHSPLAT_CHROME`
 pointing to a Chromium executable and `MESHSPLAT_THREE` pointing to a
 local Three.js directory containing `three.module.js` and
 `three.core.js`. It uses a temporary profile, loopback fixture server

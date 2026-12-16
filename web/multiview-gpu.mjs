@@ -116,14 +116,14 @@ function wireUniforms(style) {
   };
 }
 
-function wireShader(shader,child) {
+function wireShader(shader,child,wire) {
   shader.vertexShader=wireVertex+replace(shader.vertexShader,'project_vertex',`
     #include <project_vertex>
     mvdWireBary = vec3(0.);
     mvdWireBary[gl_VertexID % 3] = 1.;
     mvdParentWire = mvdWireBary;
     mvdMarked = 0u;
-    ${child?`
+    ${wire??(child?`
       mvdMarked = ((mvdTri.y >> 29u) << 3u) | ((mvdTri.z >> 27u) & 7u);
       if ((mvdCorner & 0x3ffffu) >= uint(mvdParentVertices)) {
         // Two inherited sides meet at the fixed parent corner. On the
@@ -133,7 +133,7 @@ function wireShader(shader,child) {
           mix(vec3(0.),vec3(1.),equal(uvec3(edges),uvec3(6u,5u,3u)));
         mvdParentWire = (mvdWireBary + anchor) * 0.5;
       }
-    `:''}
+    `:'')}
   `);
   shader.fragmentShader=wireFragment+replace(shader.fragmentShader,'opaque_fragment',wireBlend);
 }
@@ -250,6 +250,19 @@ if (showMeshLevels > 0.5) {
 }
 `;
 
+// An edit draw uses the same chart, photo-fade and diagnostic shaders as
+// its parent. Only vertex addressing and the inherited wire field change.
+export function compilePullShader(shader,uniforms,{
+  vertex='',begin=beginVertex,fragment='',shade='',wire,
+}={}) {
+  Object.assign(shader.uniforms,uniforms);
+  const source=replace(shader.vertexShader,'uv_vertex','');
+  shader.vertexShader=pullVertex+vertex+replace(source,'begin_vertex',begin);
+  const blend=shade?blendFragment.replace('// MVD_FRAGMENT_BEFORE_TINT',shade):blendFragment;
+  shader.fragmentShader=pullFragment+fragment+replace(shader.fragmentShader,'map_fragment',blend);
+  wireShader(shader,true,wire);
+}
+
 function layout(spec,base,count) {
   const {width:w,height:h,resolution:r}=spec;
   const packed=base && spec.compactCharts, pitch=packed ? 4 : r+2;
@@ -297,14 +310,7 @@ export function createGpuPatch(THREE,data,{page,level,texture,fallback,style={}}
   };
   uniforms.mvdWirePhase=uniforms.splitAmount;
   material.customProgramCacheKey=()=> 'mvd-pull-4';
-  material.onBeforeCompile=shader=>{
-    Object.assign(shader.uniforms,uniforms);
-    // UVs come from the original chart and its quarter-barycentric address.
-    const vertex=replace(shader.vertexShader,'uv_vertex','');
-    shader.vertexShader=pullVertex+replace(vertex,'begin_vertex',beginVertex);
-    shader.fragmentShader=pullFragment+replace(shader.fragmentShader,'map_fragment',blendFragment);
-    wireShader(shader,true);
-  };
+  material.onBeforeCompile=shader=>compilePullShader(shader,uniforms);
   let disposed=false;
   function setMaps(source,previous) {
     if (disposed || !source?.map || !previous?.map ||

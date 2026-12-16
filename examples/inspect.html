@@ -58,6 +58,12 @@ output,#stats{font:12px/1.6 ui-monospace,monospace;white-space:pre-line;color:#8
   <label for="position">LOD position <output id="phase">2.00</output></label>
   <input type="range" id="position" min="0" max="2" step=".01" value="2">
   <p>Limit the transition of nearby patches. Zoom in to request more detail.</p>
+  <div id="edits" hidden>
+    <label for="editPhase">Topology detail <output id="editPercent">100%</output></label>
+    <input type="range" id="editPhase" min="0" max="100" step="1" value="100">
+    <label><input type="checkbox" id="editColors">Edit confidence</label>
+    <p id="editStats">Zoom to L2 to stream edits.</p>
+  </div>
 </fieldset>
 <fieldset id="light" disabled>
   <label for="mode">Light

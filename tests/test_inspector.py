@@ -116,3 +116,40 @@ def test_inspector_browser():
         finally:
             server.shutdown()
             thread.join()
+
+
+def test_inspector_progressive_edits(tmp_path):
+    demo = os.environ.get("MESHSPLAT_DEMO")
+    if not demo:
+        pytest.skip("Set MESHSPLAT_DEMO to the generated two-level example")
+    import numpy as np
+    from meshsplat.edit_stream import write_edits
+    from meshsplat.lod import Reader
+    from meshsplat.surface_edits import surface_edits
+
+    root = Path(demo)
+    base, manifest = root/"scene.mvm", root/"stream"/"manifest.json"
+    reader = Reader(base, manifest)
+
+    def measured():
+        for row in reader.tiles:
+            if len(row["levels"]) == 2:
+                patch = reader.decode(row["id"])
+                d = np.zeros_like(patch.vertices)
+                d[:, 2] = .009
+                yield row["id"], surface_edits(patch, d)
+
+    descriptor = write_edits(reader, tmp_path/"edits", measured())
+    files = resources(base, manifest, Path(os.environ["MESHSPLAT_THREE"]),
+                      edits=tmp_path/"edits"/"manifest.json")
+    info = json.loads(files["config.json"])["topology"]
+    assert info["sha256"] == descriptor["sha256"]
+    script = Path(__file__).with_name("inspector-browser.mjs")
+    with serve(files) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            subprocess.run(["node", str(script), server.url, "edits"], check=True, timeout=200)
+        finally:
+            server.shutdown()
+            thread.join()

@@ -10,6 +10,7 @@ const integer = (n, min, max) => Number.isSafeInteger(n) && n >= min && n <= max
 const hash = s => typeof s === 'string' && /^[a-f0-9]{64}$/.test(s);
 const MiB = 1024 * 1024;
 const completed = new WeakMap();
+const indexDigests = new WeakMap();
 const filename = name => typeof name === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,191}$/.test(name);
 
 // Initiate cancellation without blocking release on a stalled network source.
@@ -275,7 +276,9 @@ export async function readIndex(stream, descriptor, {signal}={}) {
   const decoded = await exact(stream,meta.bytes,signal);
   await authenticate(decoded,meta);
   signal?.throwIfAborted();
-  return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(decoded));
+  const index = JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(decoded));
+  if (index && typeof index === 'object') indexDigests.set(index,meta.sha256);
+  return index;
 }
 
 // Validate metadata once. Do not fetch, inflate or enumerate any patch's
@@ -429,5 +432,20 @@ export function openDetail(header, source, transfer, index, read) {
     }
     return null;
   }
-  return {refinements, photo};
+  // Optional topology is never fetched or imported on the startup path.
+  // The transport can have a different directory from the MVD1 bundles.
+  async function openEdits(bytes, descriptor, readEdits) {
+    check(indexDigests.has(index) && typeof readEdits === 'function',
+      'Use an authenticated readIndex result for topology edits');
+    const {readEditIndex,editBatches} = await import('./edit-stream.mjs');
+    const doc = await readEditIndex(bytes,descriptor,{
+      baseSha256:index.baseSha256, parentSha256:indexDigests.get(index), tiles:index.tiles,
+    });
+    const fetchRange = (...args) => waitFor(readEdits(...args),args[4]);
+    return {index:doc, edits(id,options) {
+      tileFor(id);
+      return editBatches(doc,id,fetchRange,options);
+    }};
+  }
+  return {refinements, photo, openEdits};
 }

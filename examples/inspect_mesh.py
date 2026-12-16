@@ -13,7 +13,7 @@ from meshsplat.webmesh import stream_index
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def resources(base, manifest, three, light=None):
+def resources(base, manifest, three, light=None, edits=None):
     """Expose only selected files, never a project or dataset directory."""
     if manifest.stat().st_size > 32 << 20:
         raise ValueError("Manifest exceeds 32 MiB")
@@ -42,6 +42,17 @@ def resources(base, manifest, three, light=None):
         if path.parent != parent or path.stat().st_size != bundle["bytes"]:
             raise ValueError("Invalid local bundle")
         paths["data/"+name] = path
+    if edits is not None:
+        from meshsplat.edit_stream import EditReader
+        from meshsplat.lod import Reader
+
+        package = EditReader(Reader(base, manifest), edits)
+        data = edits.read_bytes()
+        config["topology"] = dict(format="MVD2", bytes=len(data),
+                                  sha256=hashlib.sha256(data).hexdigest())
+        paths["edits.json"] = data
+        for file in package.manifest["bundles"]:
+            paths["data/topology/"+file["url"]] = package._path(file)
     if light is not None:
         spec = json.loads(Path(str(light)+".json").read_bytes())
         if spec["baseSha256"] != transfer["sha256"] or light.stat().st_size != spec["bytes"]:
@@ -119,10 +130,11 @@ def main():
     parser.add_argument("base", type=Path)
     parser.add_argument("manifest", type=Path)
     parser.add_argument("--light", type=Path, help="Optional .mvl with adjacent .mvl.json")
+    parser.add_argument("--edits", type=Path, help="Optional MVD2 manifest for this exact MVD1 package")
     parser.add_argument("--three", type=Path, required=True, help="Three.js r180 build directory")
     parser.add_argument("--port", type=int, default=0)
     args = parser.parse_args()
-    with serve(resources(args.base, args.manifest, args.three, args.light), args.port) as server:
+    with serve(resources(args.base, args.manifest, args.three, args.light, args.edits), args.port) as server:
         print("Open", server.url, flush=True)
         try:
             server.serve_forever()

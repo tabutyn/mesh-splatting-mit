@@ -455,7 +455,9 @@ class Reader:
         self.root = path.parent.resolve()
         if path.stat().st_size > 32 << 20:
             raise ValueError("Manifest exceeds the 32 MiB limit")
-        self.manifest = json.loads(path.read_bytes())
+        index_bytes = path.read_bytes()
+        self.sha256 = hashlib.sha256(index_bytes).hexdigest()
+        self.manifest = json.loads(index_bytes)
         data = self.manifest
         if (not isinstance(data, dict) or data.get("format") != "MVD1"
                 or data.get("baseSha256") != self.base.sha256
@@ -719,7 +721,8 @@ def main(argv=None):
     partition = modes.add_parser("partition", help="Save an offline face-to-chart sidecar")
     build = modes.add_parser("encode", help="Measure and package two multiview geometry levels")
     verify = modes.add_parser("verify", help="Rebuild all patches and verify bundle hashes")
-    for mode in (partition, build, verify):
+    enhance = modes.add_parser("enhance", help="Compile optional measured topology over existing L2")
+    for mode in (partition, build, verify, enhance):
         mode.add_argument("base", type=Path, help="MVM1 or MVM2 full-resolution base")
     for mode in (partition, build):
         mode.add_argument("--target", type=int, default=4096, help="Maximum base triangles per patch")
@@ -751,12 +754,82 @@ def main(argv=None):
                        help="Maximum long side of the fallback photos in pixels")
     build.add_argument("--bundle-bytes", type=int, default=96_000_000)
     verify.add_argument("manifest", type=Path)
+    verify.add_argument("--edits", type=Path, help="Also verify an MVD2 manifest")
+    enhance.add_argument("manifest", type=Path, help="Final MVD1 index, including photo metadata")
+    enhance.add_argument("scene", type=Path)
+    enhance.add_argument("depths", type=Path)
+    enhance.add_argument("--out", type=Path, required=True)
+    enhance.add_argument("--photo-root", type=Path)
+    enhance.add_argument("--scale", type=float, default=1.)
+    enhance.add_argument("--offset", type=float, nargs=3, default=(0., 0., 0.))
+    enhance.add_argument("--tile", type=int, action="append", help="Limit to this tile, repeatable")
+    enhance.add_argument("--exclude", action="append", default=[], help="Held-out image name")
+    enhance.add_argument("--precision", type=float, default=.002, help="Final coordinate step")
+    enhance.add_argument("--single-pass", action="store_true", help="Omit separate precision ranges")
+    enhance.add_argument("--method", choices=("auto", "gzip", "rans"), default="auto")
+    enhance.add_argument("--max-views", type=int, default=8)
+    enhance.add_argument("--max-samples", type=int, default=12000)
+    enhance.add_argument("--min-views", type=int, default=3)
+    enhance.add_argument("--min-component", type=int, default=3, help="Minimum measured sheet size")
+    enhance.add_argument("--min-confidence", type=float, default=.75, help="Minimum stereo correlation")
+    enhance.add_argument("--pitch", type=float)
+    enhance.add_argument("--max-background", type=float, help="Maximum verified background distance")
+    enhance.add_argument("--validation-views", type=int, default=0,
+                         help="Use this many additional views to check proposed surfaces (at least 2)")
+    enhance.add_argument("--fit-surface", action="store_true",
+                         help="Also fit the retained surface to supported camera depths")
     args = parser.parse_args(argv)
     try:
         start = time.perf_counter()
         base = read_base(args.base)
         if args.command == "verify":
-            result = Reader(base, args.manifest).verify()
+            reader = Reader(base, args.manifest)
+            result = reader.verify()
+            if args.edits:
+                from .edit_stream import EditReader
+                result["edits"] = EditReader(reader, args.edits).verify()
+        elif args.command == "enhance":
+            from .adaptive_surface import AdaptiveSurface
+            from .edit_stream import EditReader, write_edits
+            from .edit_validation import filter_edits, validation_views
+            from .retopology import build_edits
+
+            if args.validation_views < 0 or args.validation_views == 1:
+                raise ValueError("Use zero or at least two validation views")
+            reader = Reader(base, args.manifest)
+            field = AdaptiveSurface.from_scene(args.scene, args.depths, scale=args.scale,
+                                               offset=args.offset, photo_root=args.photo_root,
+                                               exclude=args.exclude)
+            ids = sorted(set(args.tile)) if args.tile else [
+                row["id"] for row in reader.tiles if len(row["levels"]) == 2]
+
+            def proposals():
+                for tile_id in ids:
+                    patch = reader.decode(tile_id)
+                    surface = field.propose(patch.vertices, patch.faces, pitch=args.pitch,
+                                            max_views=args.max_views, max_samples=args.max_samples,
+                                            min_views=args.min_views, max_background=args.max_background)
+                    print(f"Tile {tile_id}, {len(surface.faces)} measured faces, "
+                          f"{int(surface.gaps.sum())} opening candidates", file=sys.stderr, flush=True)
+                    groups = build_edits(patch, surface, step=args.precision, min_views=args.min_views,
+                                         min_component=args.min_component, min_confidence=args.min_confidence)
+                    if args.validation_views:
+                        views = validation_views(field, patch, surface, count=args.validation_views)
+                        groups = filter_edits(patch, groups, views, step=args.precision)
+                    if args.fit_surface:
+                        from .surface_fit import fit_surface
+                        from .surface_edits import surface_edits
+
+                        groups = list(groups)
+                        displacement = fit_surface(field, patch, max_views=args.max_views)
+                        extra = surface_edits(patch, displacement, reserved=groups, step=args.precision)
+                        groups += list(extra)
+                    yield tile_id, groups
+
+            descriptor = write_edits(reader, args.out, proposals(), step=args.precision,
+                                     progressive=not args.single_pass, method=args.method)
+            report = EditReader(reader, args.out/"manifest.json", descriptor).verify()
+            result = dict(topology=descriptor, verified=report)
         elif args.command == "partition":
             n = save_partition(base, args.out, target=args.target)
             result = dict(tiles=n, baseTriangles=len(base.faces), baseSha256=base.sha256)

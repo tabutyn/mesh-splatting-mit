@@ -7,7 +7,7 @@ import pytest
 
 from meshsplat.colmap import read_scene
 from meshsplat.demo import make_scene
-from meshsplat.multiview import Pairs, sweep
+from meshsplat.multiview import Pairs, _image_names, sweep
 
 
 def test_sorted_depth_archive_for_every_view(tmp_path):
@@ -43,3 +43,43 @@ def test_no_baseline_or_missing_sparse_input(tmp_path):
     frames[1].camera = frames[0].camera
     with pytest.raises(ValueError, match="distinct camera"):
         Pairs(frames[:2], points).select(0, 4)
+
+
+def test_restricted_references_keep_scene_ids_and_exclude_supports(tmp_path):
+    make_scene(tmp_path, 64)
+    frames, _ = read_scene(tmp_path)
+    held, reference = frames[0], frames[-1]
+    # A true holdout must never even be decoded.
+    (tmp_path / "images" / held.name).unlink()
+    refs, excluded = tmp_path / "references.txt", tmp_path / "excluded.json"
+    refs.write_text(reference.name+"\n\n", encoding="utf-8")
+    excluded.write_text(json.dumps({"held": held.name}), encoding="utf-8")
+    out = tmp_path / "depth"
+    info = sweep(tmp_path, out, max_side=48, planes=16, supports=4,
+                 references=_image_names(refs), exclude=_image_names(excluded))
+    row, = info["frames"]
+    assert row["name"] == reference.name
+    assert row["file"] == f"{len(frames)-1:06d}.npz"
+    assert held.name not in row["neighbors"] and reference.name not in row["neighbors"]
+    assert row["neighbors"] == [frames[i].name for i in row["supports"]]
+    assert info["excluded"] == [held.name] and info["training_views"] == len(frames)-1
+    with np.load(out / row["file"], allow_pickle=False) as data:
+        assert data["neighbors"].tolist() == row["neighbors"]
+        assert data["neighbor_indices"].tolist() == row["supports"]
+
+
+def test_selection_rejects_unknown_conflicting_and_empty_references(tmp_path):
+    make_scene(tmp_path, 64)
+    frames, _ = read_scene(tmp_path)
+    name = frames[0].name
+    for options in (dict(references=[]), dict(exclude=["missing.png"]),
+                    dict(references=[name], exclude=[name])):
+        with pytest.raises(ValueError):
+            sweep(tmp_path, tmp_path / "out", **options)
+    assert not (tmp_path / "out").exists()
+    path = tmp_path / "references.json"
+    path.write_text(json.dumps([name]))
+    assert _image_names(path) == {name}
+    path.write_text(json.dumps([False]))
+    with pytest.raises(ValueError, match="JSON"):
+        _image_names(path)

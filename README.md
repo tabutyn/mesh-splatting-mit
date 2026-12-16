@@ -89,6 +89,13 @@ To try both levels on a generated scene, follow the
 The [camera selection example](docs/lod.md#choose-detail-from-a-perspective-camera)
 limits nearby triangle and texture residency as the camera moves.
 
+For gaps, thin surfaces or a canopy that looks too smooth, try the
+experimental [MVD2 topology layer](docs/edits.md). It uses calibrated stereo
+to change connectivity, open verified gaps and fit the retained surface.
+The browser streams independent batches followed by optional precision
+bits. Compare the result with the original in the [local inspector](docs/inspector.md)
+and [measure transfer costs](docs/edit-benchmark.md) before enabling it.
+
 ## Inspect a streamed mesh
 
 The [local inspector](docs/inspector.md) opens your own package in a

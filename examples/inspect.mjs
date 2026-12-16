@@ -256,6 +256,25 @@ async function start() {
     return bytes;
   }
   const client = openDetail(header,source,cfg.base,index,read);
+  const showConfidence = {value:0};
+  let topology, editBytes=0;
+  if (cfg.topology) {
+    $('edits').hidden=false;
+    $('editPhase').oninput=()=>{ $('editPercent').textContent=$('editPhase').value+'%'; };
+    $('editColors').onchange=()=>{ showConfidence.value=Number($('editColors').checked); };
+  }
+  // Only open the optional package once the first L2 surface is visible.
+  async function openTopology() {
+    const {createEditView} = await import('./multiview-edit-view.mjs');
+    const bytes = new Uint8Array(await (await get('edits.json')).arrayBuffer());
+    const stream = await client.openEdits(bytes,cfg.topology,async (name,...args)=>{
+      const data=await range('topology/'+name,...args);
+      editBytes+=data.byteLength;
+      return data;
+    });
+    editBytes+=bytes.byteLength;
+    return {createEditView,stream,rows:new Map(stream.index.tiles.map(t=>[t.id,t]))};
+  }
   const rig = createLighting(THREE,renderer,group,profile,{shadowSize:1536});
   for (const page of pages) {
     installLighting(page.material,rig,page,'base');
@@ -310,6 +329,55 @@ async function start() {
     let shown=0, parents, geometryError='';
     const photoErrors = ['',''];
     const entry = {goal:0, photo:0, busy:false};
+    let editIt, editError='', editAbort, editDone=false, editCount=0, updates=0;
+    const edits=[];
+    function clearEdits() {
+      editAbort?.abort();
+      void editIt?.return();
+      editAbort=editIt=undefined;
+      for (const {view} of edits) view.dispose();
+      edits.length=editCount=updates=0;
+      editDone=false;
+    }
+    async function nextEdit() {
+      editAbort ??= new AbortController();
+      const local=editAbort.signal;
+      pending++;
+      entry.busy=true;
+      try {
+        const {stream,rows,createEditView}=await (topology ??= openTopology());
+        if (local.aborted) return;
+        const row=rows.get(tile.id);
+        if (!row) { editDone=true; return; }
+        editCount=row.batches.length;
+        editIt ??= stream.edits(tile.id,{signal:local});
+        const {value,done}=await editIt.next();
+        if (local.aborted) return;
+        if (done) { editDone=true; return; }
+        const {batch,index,step,fine}=value;
+        if (fine) {
+          const state=edits[index];
+          state.view.installPrecision(batch,step);
+          state.ready=true;
+          renderer.initTexture(state.view.records);
+        } else {
+          const view=createEditView(THREE,parts[1],batch,{step,extent:header.extent,
+            precision:!!row.batches[index].fine,showConfidence,
+            maxTextureSize:renderer.capabilities.maxTextureSize});
+          edits.push({view,ready:false});
+          renderer.initTexture(view.records);
+        }
+        updates++;
+      } catch (error) {
+        if (!local.aborted) editError=error.message || 'Edit unavailable';
+      } finally { entry.busy=false; pending--; }
+    }
+    entry.editReady=()=>cfg.topology && !editError && !editDone && !entry.busy &&
+      entry.goal===2 && clock.position===2 && Number($('position').value)===2 &&
+      Number($('editPhase').value)>0 &&
+      (!editCount || edits.length < Math.ceil(editCount*Number($('editPhase').value)/100) ||
+       edits.length===editCount && $('editPhase').value==='100');
+    entry.edit=nextEdit;
     function wantedPhoto() {
       const n = entry.photo;
       if (!n || !photoErrors[n-1]) return n;
@@ -332,7 +400,7 @@ async function start() {
       try {
         if (!n) {
           if (!it) {
-            it = client.refinements(tile.id,{gpu:true,gpuCompact:true,signal});
+            it = client.refinements(tile.id,{gpu:true,gpuCompact:!cfg.topology,signal});
             if (parts.length) await it.next(); // L1 is still on the GPU.
           }
           const {value:data,done} = await it.next();
@@ -369,7 +437,31 @@ async function start() {
       } finally { entry.busy = false; pending--; }
     };
     entry.frame = dt => {
-      const {level,amount,active:moving} = clock.advance(entry.goal,parts.length,dt,Number($('position').value));
+      const ceiling=Number($('position').value);
+      const target=entry.goal===2 && clock.position===2 && ceiling===2 ?
+        editCount*Number($('editPhase').value)/100 : 0;
+      let held=false, transitioning=false, extra=0;
+      const speed=reduced ? 1 : Math.min(.25,dt/210);
+      const approach=(a,b)=>a+Math.max(-speed,Math.min(speed,b-a));
+      const holdBackground=edits.some(e=>e.view.removal && e.view.amount>0);
+      let prefixReady=true, background=false, pastCut=false;
+      for (const [i,{view,ready}] of edits.entries()) {
+        let goal=Math.min(1,Math.max(0,target-i));
+        if (view.removal) {
+          pastCut=true;
+          if (!prefixReady || !background) goal=0;
+        } else if (!pastCut) {
+          background=true;
+          if (holdBackground) goal=1;
+        }
+        prefixReady &&= view.amount===1;
+        view.setAmount(approach(view.amount,goal));
+        if (ready) view.setPrecision(approach(view.precisionAmount,goal));
+        held ||= view.amount>0;
+        transitioning ||= view.amount!==goal || (ready && view.precisionAmount!==goal);
+        extra+=view.deltaTriangles;
+      }
+      const {level,amount,active:moving} = clock.advance(held?2:entry.goal,parts.length,dt,held?2:ceiling);
       if (shown !== level) {
         if (!shown || !level) page.cover(parents,tile.id,Boolean(level));
         if (shown) parts[shown-1].mesh.visible = false;
@@ -385,13 +477,15 @@ async function start() {
       // The inspection slider only changes level. Camera movement can
       // also change the selected goal and release the fine GPU buffers.
       // A pending image belongs to the tile and can still bind to L1.
-      if (entry.goal===1 && level<=1 && parts.length===2) parts.pop().dispose();
-      const problem = (parts.length<entry.goal && geometryError) || photoErrors[entry.photo-1];
+      if (entry.goal===1 && level<=1 && parts.length===2) { clearEdits(); parts.pop().dispose(); }
+      const problem = (parts.length<entry.goal && geometryError) || photoErrors[entry.photo-1] || editError;
       const fading = photos.some(photo=>photo && photo.blend<1);
-      return {level, moving:moving || fading, count:current?.triangles ?? 0, problem};
+      return {level, moving:moving || fading || transitioning, count:(current?.triangles ?? 0)+extra,
+        problem,updates};
     };
     entry.dispose = () => {
       abort.abort();
+      clearEdits();
       void it?.return();
       archives.delete(signal);
       for (const p of parts) p.dispose();
@@ -417,9 +511,10 @@ async function start() {
       }
     }
     const count = [0,0,0];
-    let moving = 0, problem = '';
+    let moving = 0, problem = '', updates=0;
     for (const [id,t] of active) {
       const v = t.frame(dt);
+      updates+=v.updates;
       count[v.level] += v.count;
       moving += Number(v.moving);
       if (v.problem) problem ||= v.problem;
@@ -430,6 +525,14 @@ async function start() {
       if (pending>=2) break;
       const t = active.get(p.id);
       if (t.needsData()) void t.load();
+    }
+    if (cfg.topology) {
+      if (!pending) {
+        const near=plan.patches.map(p=>active.get(p.id)).find(t=>t.editReady());
+        if (near) void near.edit();
+      }
+      const info=fmt(updates)+' resident ranges · '+fmt(editBytes)+' bytes read';
+      if ($('editStats').textContent!==info) $('editStats').textContent=info;
     }
     renderer.render(scene,camera);
     const stats = fmt(count[0]+count[1]+count[2])+' triangles\nBase '+fmt(count[0])+

@@ -2,6 +2,7 @@
 // GLSL compiler, integer texture fetches, draw counts and framebuffer colors.
 import * as THREE from './three.module.js';
 import {createGpuPatch,installBaseWire,pullCorner,supportsGpuPatches} from './multiview-gpu.mjs';
+import {createEditView} from './multiview-edit-view.mjs';
 import {nextParent,packGpuPatch} from './multiview-gpu-data.mjs';
 import {refinePatch} from './multiview-refinement-codec.mjs';
 import {MeshTransition,advancePhoto,blendPhotos} from './multiview-transition.mjs';
@@ -188,6 +189,7 @@ async function run() {
     equal(pixel(draw(two,amount),50,52),color,'Photo blend');
   }
   equal(pixel(draw(two),142,140),[170,200,30],'Photo chart index');
+  checkEditDraw(draw,two,data2,style);
   const mask={hidden:Uint8Array.of(0,1,0,0),count:1};
   const kept=patchDrawIndex(mask,page.userData.mvdLayout,data2,two.triangles);
   two.mesh.geometry.setIndex(new THREE.BufferAttribute(kept,1));
@@ -419,6 +421,80 @@ async function litGrid(renderer,draw,style) {
   rig.dispose();field.dispose();page.material.dispose();geometry.dispose();
   for(const map of maps)map.dispose();
   return {counts,frames,mean,peak,diff,shadows:light.shadowDraws};
+}
+
+function checkEditDraw(draw,gpu,data,style){
+  const original=gpu.mesh.geometry;
+  function replacement(face){
+    const corners=[0,0,65535,0,0,65535];
+    return {
+      remove:Uint32Array.of(face),anchors:Uint32Array.of(face,0,0,face,65535,0,face,0,65535),
+      delta:Int32Array.of(0,0,2,0,0,2,0,0,2),
+      faces:Uint32Array.of(0,1,2),sources:Uint32Array.of(face),uv:Uint16Array.from(corners),
+      colors:Uint8Array.of(255,0,0,255,0,0,255,0,0),confidence:Uint8Array.of(255),
+    };
+  }
+  const xyz=[0,1,2].map(i=>pullCorner(data,i).position);
+  const point=[0,1].map(k=>Math.floor(size*xyz.reduce((s,p)=>s+p[k],0)/3));
+  const before=pixel(draw(gpu),...point);
+  const options={step:.02,extent:[1,1,1],precision:true};
+  const a=createEditView(THREE,gpu,replacement(0),options);
+  const b=createEditView(THREE,gpu,replacement(1),options);
+  const inspect={value:0};
+  const compile=a.mesh.material.onBeforeCompile;
+  a.mesh.material.customProgramCacheKey=()=> 'inspect-edit-position';
+  a.mesh.material.onBeforeCompile=shader=>{
+    compile(shader);
+    shader.uniforms.checkEdit=inspect;
+    shader.vertexShader='varying float checkDelta;\n'+shader.vertexShader.replace(
+      '// MVD_VERTEX_AFTER_POSITION','checkDelta=mvdDelta.z*mvdEditAmount;');
+    shader.fragmentShader='varying float checkDelta; uniform float checkEdit;\n'+shader.fragmentShader.replace(
+      '// MVD_FRAGMENT_BEFORE_TINT','if(checkEdit>0.)diffuseColor.rgb=vec3(checkDelta*10.);');
+  };
+  a.setAmount(.5);b.setAmount(1);
+  equal(pixel(draw(gpu),...point),before.map((c,k)=>(c+(k===0?255:0))*.5),'Edit half blend',2);
+  a.setAmount(1);
+  equal(pixel(draw(gpu),...point),[255,0,0],'Measured color');
+  b.dispose();
+  equal(pixel(draw(gpu),...point),[255,0,0],'Disjoint edit retired');
+  inspect.value=1;
+  equal(pixel(draw(gpu),...point),[102,102,102],'Signed coarse displacement');
+  const bytes=a.bytes;
+  a.installPrecision({delta:Int32Array.of(0,0,9,0,0,9,0,0,9)},.005);
+  check(a.bytes===bytes,'Precision update changed texture size');
+  for(const [t,expected] of [[.5,108],[1,115],[0,102],[1,115]]){
+    a.setPrecision(t);
+    equal(pixel(draw(gpu),...point),[expected,expected,expected],'Low-bit morph '+t,1);
+  }
+  inspect.value=0;
+  style.wire.value=1;
+  draw(gpu);
+  style.wire.value=0;
+  a.setAmount(0);
+  check(gpu.mesh.geometry===original,'Edit did not restore canonical draw');
+  equal(pixel(draw(gpu),...point),before,'Edit reverse');
+  a.dispose();
+  check(gpu.mesh.children.length===0,'Leaked edit mesh');
+  const hole=createEditView(THREE,gpu,{
+    remove:Uint32Array.of(0),anchors:new Uint32Array(),sources:new Uint32Array(),
+  });
+  hole.setAmount(.35);
+  equal(pixel(draw(gpu),...point),before,'Retiring triangle centroid');
+  hole.setAmount(1);
+  equal(pixel(draw({...gpu,triangles:gpu.triangles-1}),...point),[0,0,0],'Removed face');
+  hole.setAmount(.35);
+  equal(pixel(draw(gpu),...point),before,'Restored triangle centroid');
+  hole.dispose();
+  check(gpu.mesh.geometry===original,'Retired geometry did not reset');
+  const shift=replacement(0);
+  shift.colors.fill(0);shift.confidence.fill(0);
+  const chartOnly=createEditView(THREE,gpu,shift,options);
+  chartOnly.installPrecision({delta:Int32Array.of(0,0,9,0,0,9,0,0,9)},.005);
+  for(const t of [.1,.65,1,.65,0]){
+    chartOnly.setAmount(t);chartOnly.setPrecision(t);
+    equal(pixel(draw(gpu),...point),before,'Zero-confidence edit changed chart exposure');
+  }
+  chartOnly.dispose();
 }
 
 function checkAreaColors(draw,style,page,one,two){
