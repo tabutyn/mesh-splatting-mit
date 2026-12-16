@@ -161,6 +161,22 @@ channel difference from a full-precision render across all nine views was
 uses the joint fit's vertex terms. A separately refitted vertex-only model
 can give a different score.
 
+### What progression costs
+
+NPZ preserves floating-point appearance. To isolate the cost of progressive
+access, the script also estimates a single-payload size at **identical color
+precision**. Keep the header and compressed base, remove the directory and
+compress all supported int16 corrections together in byte planes with zlib.
+The script checks the quantized samples against the full decoder. This
+comparison averaged 93,597 bytes. The progressive version cost 12.65% more
+in exchange for early rendering and incremental refinement. The single
+payload is a size estimate without its own file reader.
+
+Use `--block` to compare packet sizes. Larger groups amortize directory
+entries and zlib headers. Smaller groups let the scheduler prioritize a
+small region and leave fewer bytes unused near a budget boundary. Compare
+the recorded `consumed` values alongside PSNR when changing the block size.
+
 Omit `--all` to reserve just the last camera. Supply `--scene` and `--mesh`
 together for a custom calibrated scene with a fixed OBJ. The script uses
 a black background for custom scenes and evaluates valid pixels including

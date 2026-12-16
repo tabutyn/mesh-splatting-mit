@@ -4,6 +4,7 @@ import argparse
 from dataclasses import asdict
 import json
 from pathlib import Path
+import zlib
 
 import numpy as np
 
@@ -11,7 +12,9 @@ from meshsplat import fit, render
 from meshsplat.assets import read_obj
 from meshsplat.colmap import read_scene, read_view
 from meshsplat.demo import BACKGROUND, make_scene
-from meshsplat.progressive import DEFAULT_BITS, DEFAULT_STEP, Reader, pack
+from meshsplat.progressive import (
+    DEFAULT_BITS, DEFAULT_STEP, Reader, _ENTRY, _planes, _quantize, _support, pack,
+)
 
 
 def psnr(prediction, view):
@@ -21,6 +24,19 @@ def psnr(prediction, view):
     if not error.size:
         raise ValueError("Empty evaluation mask")
     return float(-10 * np.log10(max(np.mean(error**2), 1e-12)))
+
+
+def single_payload_bytes(model, decoded, layout, step):
+    """Size proxy with identical quantized texels and no progressive directory."""
+    base = layout.base_bytes - _ENTRY.size * (layout.coarse_packets + layout.fine_packets)
+    if not model.residual.size:
+        return base
+    support = _support(model.residual.shape[1])
+    q = _quantize(model.residual[:, support], step)
+    if not q.any():
+        return base
+    np.testing.assert_array_equal(q, _quantize(decoded.residual[:, support], step))
+    return base + len(zlib.compress(_planes(q)))
 
 
 def compare(model, train, test, out, **options):
@@ -50,6 +66,8 @@ def compare(model, train, test, out, **options):
         np.testing.assert_array_equal(current.mesh.faces, model.mesh.faces)
         if name == "index":
             full = rendered
+            result["single_payload_bytes"] = single_payload_bytes(
+                model, current, layout, options.get("step", DEFAULT_STEP))
         else:
             np.testing.assert_array_equal(rendered, full)
     result["peak_rgb_error"] = float(np.max(np.abs(full - reference)))
@@ -92,6 +110,9 @@ def main():
                               for name, rows in result["schedules"].items()}, flush=True)
     report = dict(folds=results, step=args.step, block=args.block, bits=args.bits)
     (args.out / "metrics.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    single = sum(x["single_payload_bytes"] for x in results)
+    progressive = sum(x["layout"]["total_bytes"] for x in results)
+    print(f"Progressive size versus equal-precision single payload {progressive/single:.3f}x")
     for label in ("0", "25", "50", "75", "coarse", "100"):
         print(label, {name: round(float(np.mean([x["schedules"][name][label]["db"]
                                                 for x in results])), 4)
