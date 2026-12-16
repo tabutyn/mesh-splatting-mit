@@ -1,6 +1,7 @@
 """Compile measured vector displacements into independently morphable patches."""
 
 import numpy as np
+from scipy.sparse import csr_matrix
 
 from .edit_codec import EditBatch
 from .retopology import _CORNERS, _adjacency, _normal, _safe_delta
@@ -18,11 +19,14 @@ def _partition(centers, ids, limit):
 
 def _guard(vertices, faces, delta, step):
     """Bound projected triangle area over every mixture of coarse, fine and base."""
-    start = vertices[faces]
-    area = _normal(start)
-    area2 = np.einsum("ij,ij->i", area, area)
-    for _ in range(12):
-        fine = delta[faces].astype(np.int64)
+    pending = faces
+    incident = None
+    iteration = 0
+    while len(pending):
+        start = vertices[pending]
+        area = _normal(start)
+        area2 = np.einsum("ij,ij->i", area, area)
+        fine = delta[pending].astype(np.int64)
         coarse = ((fine+2)//4)*4
         end = (start, start+coarse*step, start+fine*step)
         # Check all six degree-two Bernstein coefficients on the barycentric
@@ -31,16 +35,28 @@ def _guard(vertices, faces, delta, step):
         tests = normal[1:]
         for i, j in ((0, 1), (0, 2), (1, 2)):
             tests.append(2*_normal((end[i]+end[j])*.5) - .5*(normal[i]+normal[j]))
-        bad = np.zeros(len(faces), bool)
+        bad = np.zeros(len(pending), bool)
         for value in tests:
             bad |= np.einsum("ij,ij->i", area, value) <= .08*area2
         bad &= (fine != 0).any(axis=(1, 2))
         if not bad.any():
             return
-        slots = np.unique(faces[bad])
-        delta[slots] = np.trunc(delta[slots].astype(float)*.5).astype(np.int32)
-    # Never emit an unresolved inversion or a propagation cascade.
-    delta.fill(0)
+        slots = np.unique(pending[bad])
+        slots = slots[np.any(delta[slots] != 0, axis=1)]
+        if iteration < 12:
+            delta[slots] = np.trunc(delta[slots].astype(float)*.5).astype(np.int32)
+        else:
+            # Reject only the unresolved vertices. Each subsequent pass pins
+            # at least one more vertex, so even a long fold cascade terminates.
+            delta[slots] = 0
+        iteration += 1
+        # Only incident triangles can have changed. Recheck even previously
+        # good neighbors, since damping one corner can introduce a new fold.
+        if incident is None:
+            incident = csr_matrix((np.ones(faces.size, bool),
+                                   (faces.ravel(), np.arange(len(faces)).repeat(3))),
+                                  shape=(len(vertices), len(faces)))
+        pending = faces[np.unique(incident[slots].indices)]
 
 
 def _identity(patch, ids, delta):

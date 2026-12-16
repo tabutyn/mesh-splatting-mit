@@ -48,7 +48,7 @@ class SurfaceProposal:
 class _Photo:
     name: str
     camera: Camera
-    image: Path
+    image: Path | None
     gray: np.ndarray
     depth: np.ndarray | None
     minimum: np.ndarray | None
@@ -60,6 +60,8 @@ class _Photo:
 
     def sample(self, uv, *, conservative=False):
         """Masked nearest coarse depth, never interpolated across a silhouette."""
+        if conservative and self.minimum is None:
+            raise ValueError("Conservative sampling needs a depth neighborhood")
         x, y = uv[..., 0], uv[..., 1]
         h, w = self.gray.shape
         ix = np.clip(x, 0, w-1).astype(np.intp)
@@ -400,14 +402,15 @@ def _scaled(camera, size, scale, offset):
 class AdaptiveSurface:
     """Bounded camera cache and local multiview proposal builder."""
 
-    def __init__(self, cameras, load):
+    def __init__(self, cameras, load, *, depth_only=False):
         self.cameras = cameras
         self._load = lru_cache(maxsize=16)(load)
+        self._depth_only = depth_only
 
     @classmethod
     def from_scene(cls, scene, depths, *, scale=1., offset=(0., 0., 0.), photo_root=None,
-                   exclude=(), min_confidence=.08, strict_exclude=True):
-        """Read calibration and index depths by image name. Load pixels lazily."""
+                   exclude=(), min_confidence=.08, strict_exclude=True, depth_only=False):
+        """Load pixels lazily. Depth-only fitting uses the stereo validity mask."""
         offset = np.asarray(offset, float)
         if (offset.shape != (3,) or not np.isfinite(offset).all()
                 or not np.isfinite(scale) or scale <= 0 or not 0 <= min_confidence <= 1):
@@ -421,7 +424,7 @@ class AdaptiveSurface:
         rows = manifest.get("frames", [])
         listed = {r["file"]: r["name"] for r in rows}
         masks = manifest.get("use_masks", True)
-        if masks and (scene / "masks").is_dir() and not (root / "masks").is_dir():
+        if not depth_only and masks and (scene / "masks").is_dir() and not (root / "masks").is_dir():
             raise ValueError("Alternate photos need their matching masks")
         excluded = {exclude} if isinstance(exclude, str) else set(exclude)
         files = {}
@@ -446,6 +449,13 @@ class AdaptiveSurface:
                 depth = _load_depth(files[name], lookup, min_confidence)
                 if depth.name != name:
                     raise ValueError(f"Incorrect depth camera for {files[name].name}")
+                if depth_only:
+                    size = depth.camera.width, depth.camera.height
+                    camera = _scaled(lookup[name].camera, size, scale, offset)
+                    z = depth.depth * scale
+                    # The stereo sweep has already removed invalid pixels.
+                    # No grayscale or RGB decode is required for a geometric vote.
+                    return _Photo(name, camera, None, z > 0, z, None, depth.confidence)
             image, mask = _raster_paths(root, name, masks)
             original = lookup[name].camera
             with Image.open(image) as source:
@@ -463,7 +473,7 @@ class AdaptiveSurface:
 
         cameras = {n: _scaled(lookup[n].camera, (lookup[n].camera.width, lookup[n].camera.height),
                               scale, offset) for n in sorted(files) if n not in excluded}
-        return cls(cameras, load)
+        return cls(cameras, load, depth_only=depth_only)
 
     def _select(self, centers, normals, count, min_views, max_background, *, depth_only=False):
         idx = np.linspace(0, len(centers)-1, min(192, len(centers)), dtype=int)
@@ -512,7 +522,7 @@ class AdaptiveSurface:
         # slots with independent neighbors. A discarded map does not disqualify
         # its *own* photograph when that photograph is not held out.
         pool = {v.name: v for v in views}
-        names = list(pool) + ([] if depth_only else candidates[:4*count])
+        names = list(pool) + ([] if depth_only or self._depth_only else candidates[:4*count])
         rays = _unit(np.array([self.cameras[n].center-center for n in names]))
         degrees = np.rad2deg(np.arccos(np.clip(rays @ rays.T, -1, 1)))
         affinity = np.exp(-((degrees-10.)/14.)**2)
@@ -536,6 +546,8 @@ class AdaptiveSurface:
     def propose(self, vertices, faces, *, pitch=None, max_views=8, max_samples=12000,
                 min_views=3, max_background=None):
         """Return measured sheets and conservative per-input-face deletion evidence."""
+        if self._depth_only:
+            raise ValueError("Photometric proposals require image pixels")
         if not all(type(n) is int for n in (max_views, max_samples, min_views)) or not (
                 3 <= min_views <= max_views and max_samples > 0):
             raise ValueError("Need at least three views and a positive sample budget")

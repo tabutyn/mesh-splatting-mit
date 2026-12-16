@@ -339,6 +339,8 @@ for await (const item of source.edits(tile.id, {signal})) {
     maxTextureSize: renderer.capabilities.maxTextureSize,
   });
   try {
+    await view.prepare(renderer, camera, scene);
+    signal.throwIfAborted();
     renderer.initTexture(view.records);
     views.set(item.index, view);
   } catch (error) {
@@ -347,6 +349,12 @@ for await (const item of source.edits(tile.id, {signal})) {
   }
 }
 ```
+
+Calling `prepare` compiles each shader while the parent stays visible.
+Pass the scene used for the parent draw so the renderer can select its
+color space even if the application composites through a render target.
+The host can continue rendering while the shader compiles. A later
+opening uses a separate shader and also needs preparation.
 
 Advance each view with `view.setAmount(t)` in the frame loop as it
 becomes available. Hold the original patch at its completed L2 position
@@ -368,11 +376,12 @@ last complete draw remains visible.
 The shader samples the original photo charts and blends measured sRGB
 colors in linear space by confidence. Stationary corners keep their
 original texture. The optional `photoWeight` scales the measured color
-contribution from zero to one. Setting `showConfidence.value = 1` tints
-low-confidence faces orange, high-confidence faces green and retiring
-faces pink. Wireframe, displaced-vertex and area controls share the
-parent's uniforms. A confidence value describes the supplied observations
-and cannot establish that a surface is correct.
+contribution from zero to one. The **Edit coverage** overlay retains
+the existing `showConfidence.value = 1` switch. Cyan marks geometry-only
+edits, green marks edits carrying sampled color, and pink marks triangles
+as they collapse to open a gap. Unedited faces remain untinted. The color
+weight does not measure geometric accuracy. Wireframe, displaced-vertex
+and area controls share the parent's uniforms.
 
 Each new face and each shared vertex use two RGBA32UI texels, or 32
 bytes each, plus final row padding. The optional precision layer stores

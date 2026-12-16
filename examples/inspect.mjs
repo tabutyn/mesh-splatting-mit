@@ -175,19 +175,23 @@ function orbit(camera, renderer, radius, changed) {
   reset();
 }
 
-function controls(rig) {
+function controls(rig,showConfidence) {
   $('surface').disabled = false;
   $('position').oninput = () => { $('phase').textContent = Number($('position').value).toFixed(2); };
   function overlay(e) {
-    if (e.target === $('area') && $('area').checked) $('levels').checked = false;
-    if (e.target === $('levels') && $('levels').checked) $('area').checked = false;
+    const colors = ['area','levels','editColors'];
+    if (e.target.checked && colors.includes(e.target.id)) {
+      for (const id of colors) if (id !== e.target.id) $(id).checked = false;
+    }
     style.area.value = Number($('area').checked);
     style.wire.value = $('wire').checked ? (style.area.value ? .42 : .78) : 0;
     style.displaced.value = Number($('moved').checked);
     style.enabled.value = Number($('levels').checked);
     $('legend').hidden = !$('area').checked;
+    showConfidence.value = Number($('editColors').checked);
+    $('editKey').hidden = !$('editColors').checked;
   }
-  for (const id of ['wire','moved','area','levels']) $(id).onchange = overlay;
+  for (const id of ['wire','moved','area','levels','editColors']) $(id).onchange = overlay;
   if (!rig) {
     if (!$('notice').textContent) $('notice').textContent = 'Load an MVL1 field to relight this mesh.';
     return;
@@ -261,7 +265,6 @@ async function start() {
   if (cfg.topology) {
     $('edits').hidden=false;
     $('editPhase').oninput=()=>{ $('editPercent').textContent=$('editPhase').value+'%'; };
-    $('editColors').onchange=()=>{ showConfidence.value=Number($('editColors').checked); };
   }
   // Only open the optional package once the first L2 surface is visible.
   async function openTopology() {
@@ -273,14 +276,14 @@ async function start() {
       return data;
     });
     editBytes+=bytes.byteLength;
-    return {createEditView,stream,rows:new Map(stream.index.tiles.map(t=>[t.id,t]))};
+    return {createEditView,stream};
   }
   const rig = createLighting(THREE,renderer,group,profile,{shadowSize:1536});
   for (const page of pages) {
     installLighting(page.material,rig,page,'base');
     installBaseWire(page.material,style);
   }
-  controls(rig);
+  controls(rig,showConfidence);
 
   const radius = group.scale.length()*.5;
   const center = new THREE.Vector3().fromArray(header.min).addScaledVector(group.scale,.5);
@@ -329,12 +332,12 @@ async function start() {
     let shown=0, parents, geometryError='';
     const photoErrors = ['',''];
     const entry = {goal:0, photo:0, busy:false};
-    let editIt, editError='', editAbort, editDone=false, editCount=0, updates=0;
+    let editIt, editRow, editError='', editAbort, editDone=false, editCount=0, updates=0;
     const edits=[];
     function clearEdits() {
       editAbort?.abort();
       void editIt?.return();
-      editAbort=editIt=undefined;
+      editAbort=editIt=editRow=undefined;
       for (const {view} of edits) view.dispose();
       edits.length=editCount=updates=0;
       editDone=false;
@@ -345,12 +348,12 @@ async function start() {
       pending++;
       entry.busy=true;
       try {
-        const {stream,rows,createEditView}=await (topology ??= openTopology());
+        const {stream,createEditView}=await (topology ??= openTopology());
         if (local.aborted) return;
-        const row=rows.get(tile.id);
-        if (!row) { editDone=true; return; }
-        editCount=row.batches.length;
-        editIt ??= stream.edits(tile.id,{signal:local});
+        editIt ??= stream.edits(tile.id,{signal:local,onRow(row) {
+          editRow=row;
+          editCount=row.batches.length;
+        }});
         const {value,done}=await editIt.next();
         if (local.aborted) return;
         if (done) { editDone=true; return; }
@@ -362,10 +365,18 @@ async function start() {
           renderer.initTexture(state.view.records);
         } else {
           const view=createEditView(THREE,parts[1],batch,{step,extent:header.extent,
-            precision:!!row.batches[index].fine,showConfidence,
+            precision:!!editRow.batches[index].fine,showConfidence,
             maxTextureSize:renderer.capabilities.maxTextureSize});
-          edits.push({view,ready:false});
-          renderer.initTexture(view.records);
+          // The parent remains intact until the first replacement program
+          // has linked. A camera reversal can dispose the tile while waiting.
+          try {
+            renderer.initTexture(view.records);
+            await view.prepare(renderer,camera,scene);
+            if (local.aborted) return;
+            edits.push({view,ready:false});
+          } finally {
+            if (edits.at(-1)?.view!==view) view.dispose();
+          }
         }
         updates++;
       } catch (error) {

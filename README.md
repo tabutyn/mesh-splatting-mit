@@ -96,6 +96,10 @@ The browser streams independent batches followed by optional precision
 bits. Compare the result with the original in the [local inspector](docs/inspector.md)
 and [measure transfer costs](docs/edit-benchmark.md) before enabling it.
 
+The [canopy encoder](docs/adaptive-surface.md#encoding-tree-crowns)
+fits multiple depth layers and bisects shared edges with additional
+camera evidence. It can also process all fine tiles without a color filter.
+
 ## Inspect a streamed mesh
 
 The [local inspector](docs/inspector.md) opens your own package in a

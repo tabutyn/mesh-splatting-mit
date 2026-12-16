@@ -56,6 +56,54 @@ def _scene(root, *, eyes=(-.65, -.26, .15, .53), plane=None, bias=.025,
     return depths
 
 
+def test_canopy_cli_round_trip_on_calibrated_planar_relief(tmp_path, capsys):
+    from meshsplat.bake_export import Surface
+    from meshsplat.canopy import main
+    from meshsplat.core import Mesh
+    from meshsplat.edit_stream import EditReader
+    from meshsplat.lod import Reader, encode
+    from meshsplat.webmesh import pack
+
+    depths = _scene(tmp_path, plane=4.06, bias=0.)
+    points, faces = _grid(8)
+    points[:, 2] += .001*points[:, 0]
+    surface = Surface(Mesh(points, faces), 4, [])
+    surface.textures = [Image.new("RGB", (w, h), "green") for _, _, w, h in surface.charts()]
+    base = tmp_path/"mesh.mvm"
+    pack(surface, base, predict=True)
+
+    def observe(level, endpoints, normals, *, ids):
+        return np.full(len(ids), .002/level), np.ones(len(ids), bool)
+
+    encode(base, tmp_path/"parent", observe, target=128)
+    manifest = tmp_path/"parent"/"manifest.json"
+    out = tmp_path/"edits"
+    capsys.readouterr()
+    main([str(p) for p in (base, manifest, tmp_path, depths)] +
+         ["--out", str(out), "--minimum-green", "0"])
+    result = json.loads(capsys.readouterr().out)
+    parent = Reader(base, manifest)
+    ed = EditReader(parent, out/"manifest.json")
+    assert ed.verify() == result["verification"] and len(ed.tiles) == 1
+    assert result["descriptor"]["bytes"] == (out/"index.json").stat().st_size
+    assert (out/"edit-pages.bin").stat().st_size
+    assert np.max(ed.decode(0).vertices[:, 2]) > 4.035
+
+
+def test_geometric_fit_reads_masked_depth_without_opening_rgb(tmp_path, monkeypatch):
+    depths = _scene(tmp_path, invalid=(2,))
+    monkeypatch.setattr(Image, "open", lambda *args: pytest.fail("unexpected photo decode"))
+    field = AdaptiveSurface.from_scene(tmp_path, depths, depth_only=True)
+    view = field._load("view-2.png")
+    assert view.gray.shape == view.depth.shape and not view.gray.any()
+    assert view.image is None and view.minimum is None
+    assert field._load("view-1.png").gray.all()
+    with pytest.raises(ValueError, match="Photometric"):
+        field.propose(*_grid())
+    excluded = AdaptiveSurface.from_scene(tmp_path, depths, depth_only=True, exclude=["view-0.png"])
+    assert "view-0.png" not in excluded.cameras and excluded._load("view-1.png") is None
+
+
 def test_crop_stereo_refines_depth_and_preserves_two_disconnected_surfaces(tmp_path):
     depths = _scene(tmp_path)
     scale, shift = 13., np.array([2., -8., 14.])

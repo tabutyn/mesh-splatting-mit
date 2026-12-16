@@ -27,6 +27,40 @@ Point its URL at the deployed manifest and keep the bundles beside it.
 The [local inspector](inspector.md#inspect-a-topology-package) can read
 the package directly.
 
+### Stream the directory by tile
+
+For a large scene, build a browser directory after checking the original
+manifest with `meshsplat-lod verify`. This step leaves every geometry and
+precision byte unchanged.
+
+```sh
+python -m meshsplat.edit_index runs/edits/manifest.json --out runs/web-edits
+```
+
+The command prints the descriptor for `index.json`. Serve that file,
+`edit-pages.bin` and the copied edit bundles side by side. Support HTTP
+byte ranges with identity encoding on the binary files. Omitting `--out`
+adds the two directory files beside the originals and refuses to overwrite
+an existing directory file. Keep `manifest.json` for the Python reader,
+validation and benchmarks.
+
+The small root binds the base, parent, bundle lengths and digests. A bitmap
+marks active tile IDs, so a missing tile costs no further reads. The page
+table gives each contiguous range in `edit-pages.bin` its own SHA-256.
+Every row in the page retains its parent digest, canonical face count,
+error bounds, batch counts and per-range digests. The reader reconstructs
+offsets by walking the checked lengths from the page's starting byte in
+the concatenated bundles. No earlier page is required.
+
+The default groups up to 16 active tile rows per page, splitting earlier
+at 32 KiB between rows. A single large row stays intact. Choose
+`--rows-per-page 2` for a sparse pilot where the camera reaches only one
+or two edited patches. The allowed range is 1 to 64. Count the root,
+all requested page ranges, geometry and precision when comparing transfer
+budgets. The [benchmark](edit-benchmark.md) reports the original JSON
+index separately. Substitute the root and requested page sizes for that
+index when evaluating the paged version.
+
 Use the scale and offset from the original bake when mesh coordinates
 differ from the camera solve. The default final step is 0.002 mesh units.
 Choose `--precision` from the accuracy of the observations. A fine grid
@@ -125,6 +159,12 @@ range transport signature as MVD1, rooted at the MVD2 directory. Its
 async iterator yields whole coarse batches first, then updates with the
 same index and `fine: true`. Stop iteration to stop fetching. Apply
 precision updates to the existing draw. Never display both copies.
+The same call opens a paged directory. Use
+`stream.edits(id, {signal, onRow: row => inspect(row.batches)})` to receive
+the validated row before the first batch. In paged mode `stream.index.tiles`
+stays empty. The iterator retains up to eight parsed pages for nearby
+requests in an internal cache. A scheduler managing its
+own cache can use `editIndexPage` and `readEditPage` in `web/edit-stream.mjs`.
 For renderer integration see [WebGL2 edits](gpu-mesh.md#reversible-mvd2-edits).
 For an in-memory CPU comparison use the following.
 

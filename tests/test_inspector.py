@@ -118,11 +118,13 @@ def test_inspector_browser():
             thread.join()
 
 
-def test_inspector_progressive_edits(tmp_path):
+@pytest.mark.parametrize("paged", [False, True])
+def test_inspector_progressive_edits(tmp_path, paged):
     demo = os.environ.get("MESHSPLAT_DEMO")
     if not demo:
         pytest.skip("Set MESHSPLAT_DEMO to the generated two-level example")
     import numpy as np
+    from meshsplat.edit_index import write_paged_index
     from meshsplat.edit_stream import write_edits
     from meshsplat.lod import Reader
     from meshsplat.surface_edits import surface_edits
@@ -140,8 +142,10 @@ def test_inspector_progressive_edits(tmp_path):
                 yield row["id"], surface_edits(patch, d)
 
     descriptor = write_edits(reader, tmp_path/"edits", measured())
+    if paged:
+        descriptor = write_paged_index(tmp_path/"edits"/"manifest.json", rows_per_page=2)
     files = resources(base, manifest, Path(os.environ["MESHSPLAT_THREE"]),
-                      edits=tmp_path/"edits"/"manifest.json")
+                      edits=tmp_path/"edits"/descriptor["url"])
     info = json.loads(files["config.json"])["topology"]
     assert info["sha256"] == descriptor["sha256"]
     script = Path(__file__).with_name("inspector-browser.mjs")
@@ -149,7 +153,8 @@ def test_inspector_progressive_edits(tmp_path):
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            subprocess.run(["node", str(script), server.url, "edits"], check=True, timeout=200)
+            subprocess.run(["node", str(script), server.url, "edits", "paged" if paged else "flat"],
+                           check=True, timeout=200)
         finally:
             server.shutdown()
             thread.join()

@@ -7,6 +7,8 @@ from scipy.spatial.transform import Rotation
 
 from meshsplat.adaptive_surface import AdaptiveSurface, _Photo
 from meshsplat.core import Camera
+from meshsplat.edge_fit import fit_edges
+from meshsplat.edit_stream import origins
 from meshsplat.lod_patch import Patch
 from meshsplat.surface_fit import fit_surface
 
@@ -26,7 +28,7 @@ def _wave(x, y):
     return .08*np.sin(3.7*x+.5)*np.cos(2.4*y)
 
 
-def _field(*, eyes=(-.72, -.35, .05, .37, .69), values=None, bad=(), masked=(),
+def _field(*, eyes=(-.72, -.35, .05, .37, .69), values=None, bad=(), masked=(), step=False,
            missing=(), confidence=1., rotation=np.eye(3), shift=np.zeros(3)):
     photos = {}
     w, h, focal = 180, 120, 156.
@@ -38,7 +40,11 @@ def _field(*, eyes=(-.72, -.35, .05, .37, .69), values=None, bad=(), masked=(),
         center = np.array([eye, 0, 0]) @ rotation.T + shift
         c = Camera(w, h, focal, focal, w/2, h/2, rotation.T, -rotation.T @ center)
         depth = np.full_like(dx, 4.)
-        if values is None:
+        if step:
+            # A foreground half-plane ends in front of a second plane. The
+            # silhouette shifts in the individual views with camera parallax.
+            depth[:] = np.where(eye+3.92*dx < 0, 3.92, 4.08)
+        elif values is None:
             for _ in range(10):
                 depth[:] = 4.+_wave(eye+depth*dx, depth*dy)
         else:
@@ -91,6 +97,7 @@ def test_rigid_camera_and_mesh_rotation_give_the_same_world_displacements():
 def test_no_move_when_there_is_no_independent_consensus(params):
     patch, _ = _grid()
     assert not fit_surface(_field(**params), patch).any()
+    assert not fit_surface(_field(**params), patch, multiscale=True).any()
 
 
 def test_outlier_cannot_reverse_consistent_normal_motion():
@@ -111,3 +118,43 @@ def test_nonmanifold_edges_are_locked_and_invalid_budgets_rejected():
     assert not correction[duplicate].any() and correction.any()
     with pytest.raises(ValueError, match="three views"):
         fit_surface(field, patch, max_views=2)
+
+
+def test_multiscale_search_resolves_two_measured_depth_layers_across_a_step():
+    patch, locked = _grid(58)
+    field = _field(step=True)
+    single = fit_surface(field, patch)
+    detail = fit_surface(field, patch, multiscale=True)
+    x = patch.vertices[:, 0]
+    inside = (~locked) & (np.abs(x) > .06)
+    goal = np.where(x < 0, -.08, .08)
+    old = np.abs(single[:, 2]-goal)
+    new = np.abs(detail[:, 2]-goal)
+    assert np.median(new[inside]) < .35*np.median(old[inside])
+    assert np.median(new[inside]) < .006
+    assert not detail[locked].any() and not detail[:, :2].any()
+    assert (goal[inside]*detail[inside, 2] > 0).all()
+
+
+def test_stationary_edge_gains_one_measured_vertex_shared_by_both_charts():
+    patch, _ = _grid()
+    d = np.zeros_like(patch.vertices)
+    field = _field()
+    batches = list(fit_edges(field, patch, d, budget=12))
+    assert len(batches) == 12
+    claimed = set()
+    for b in batches:
+        assert len(b.remove) == 2 and claimed.isdisjoint(b.remove)
+        claimed.update(b.remove)
+        assert len(b.faces) == 4 and np.all(b.faces[:, 2] == 4)
+        assert np.array_equal(np.sort(b.sources), np.repeat(b.remove, 2))
+        assert not b.delta[:4].any()
+        point = origins(patch, b.anchors)[-1]
+        depth = .004*b.delta[4, 2]
+        assert depth != 0 and abs(_wave(*point[:2])-depth) < .015
+    assert not list(fit_edges(field, patch, d, budget=0))
+    assert not list(fit_edges(field, patch, d+1))
+    assert not list(fit_edges(_field(masked=(1, 2, 3)), patch, d))
+    assert not list(fit_edges(_field(values=(0.,)*5), patch, d))
+    with pytest.raises(ValueError, match="edge fit"):
+        list(fit_edges(field, patch, d, max_views=2))

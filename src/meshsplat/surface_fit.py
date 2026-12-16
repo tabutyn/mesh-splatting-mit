@@ -123,11 +123,132 @@ def _regularize(raw, normals, edge, i, j):
     return fitted
 
 
-def fit_surface(field, patch, *, max_views=12):
+def _sample_layer(view, h):
+    """Unmixed depth at each candidate pixel, including either side of a step."""
+    z = h[..., 2]
+    x = h[..., 0] / np.maximum(z, 1.e-9)
+    y = h[..., 1] / np.maximum(z, 1.e-9)
+    height, width = view.gray.shape
+    inside = (z > 0) & (x >= 0) & (x < width) & (y >= 0) & (y < height)
+    x = np.clip(x, 0, width-1.e-6)
+    y = np.clip(y, 0, height-1.e-6)
+    mask = view.gray[y.astype(np.intp), x.astype(np.intp)] > 0
+    ix = (x * (view.depth.shape[1]/width)).astype(np.intp)
+    iy = (y * (view.depth.shape[0]/height)).astype(np.intp)
+    measured = view.depth[iy, ix]
+    conf = view.confidence[iy, ix] if view.confidence is not None else np.ones_like(z)
+    valid = inside & mask & (measured > 0) & (conf >= .15)
+    pixel = np.maximum(view.footprint(z), 1.e-12)
+    return (measured-z)/pixel, np.where(valid, np.sqrt(conf), 0.)
+
+
+def _search(views, xyz, direction, edge, locked, affinity):
+    """Search narrow and broad depth layers along a coherent local direction."""
+    radii = []
+    for view in views:
+        z = view.camera.project(xyz)[:, 2]
+        radii.append(np.where(z > 0, np.minimum(.025*z, 13.*view.footprint(z)), np.inf))
+    radius = np.minimum(np.median(radii, axis=0), 7.*edge)
+    # Concentrate samples around the current surface without discarding
+    # separate depth modes at a canopy edge, overhang or fine silhouette.
+    grid = np.linspace(-1., 1., 25)
+    steps = .25*grid + .75*grid*np.abs(grid)
+    distance = radius[:, None] * steps
+    evidence = np.zeros_like(distance)
+    near = np.zeros_like(distance, np.int32)
+    for view in views:
+        c = view.camera
+        initial = c.project(xyz)
+        change = direction @ (c.intrinsics @ c.rotation).T
+        cosine = np.abs(np.einsum("ij,ij->i", _unit(xyz-c.center), direction))
+        for start in range(0, len(xyz), 8192):
+            sl = slice(start, start+8192)
+            h = initial[sl, None] + change[sl, None]*distance[sl, :, None]
+            error, confidence = _sample_layer(view, h)
+            # Nearer intervening geometry is occlusion. Clear space in front
+            # of a measured layer counts against a candidate.
+            corr = 1./(1.+(error/1.65)**2)
+            cost = corr - .20*np.clip((error-2.)/3., 0., 1.)
+            weight = confidence * np.where(cosine[sl] > .25, cosine[sl], 0.)[:, None]
+            evidence[sl] += weight*cost
+            near[sl] += (weight > 0) & (np.abs(error) < 2.75)
+
+    # Aggregate support for the same mode in the one- and two-ring graph.
+    # This regularizes the hypothesis scores, never the measured depths.
+    smooth = affinity @ evidence
+    score = .59*evidence + .26*smooth + .15*(affinity @ smooth)
+    score -= .08*np.maximum(score.max(axis=1), 0.)[:, None]*np.abs(steps)
+    peak = np.argmax(np.where(near >= 3, score, -np.inf), axis=1)
+    rows = np.arange(len(xyz))
+    mid = len(grid)//2
+    best = score[rows, peak]
+    usable = (~locked & (peak > 0) & (peak < len(grid)-1) & (peak != mid)
+              & (best > .55) & (best > score[:, mid]+.05))
+    # Local quadratic interpolation supplies a sub-step depth, followed by
+    # a separate geometric check at that exact offset.
+    left = score[rows, np.maximum(peak-1, 0)]
+    right = score[rows, np.minimum(peak+1, len(steps)-1)]
+    sub = np.clip(.5*(right-left)/np.maximum(2.*best-left-right, 1.e-9), -.5, .5)
+    estimate = radius*np.interp(peak+sub, np.arange(len(steps)), steps)
+    return np.where(usable, estimate, 0.)
+
+
+def _verify(views, xyz, direction, baseline, proposed):
+    """Independent reprojections must support the selected layer itself."""
+    target = xyz+proposed
+    current = xyz+baseline
+    wins = np.zeros((len(views), len(xyz)), bool)
+    usable = np.zeros_like(wins)
+    gain = np.zeros_like(wins, dtype=float)
+    for k, view in enumerate(views):
+        c = view.camera
+        original, c0 = _sample_layer(view, c.project(xyz))
+        old, c1 = _sample_layer(view, c.project(current))
+        new, c2 = _sample_layer(view, c.project(target))
+        incidence = np.abs(np.einsum("ij,ij->i", _unit(xyz-c.center), direction))
+        valid = (c0 > 0) & (c1 > 0) & (c2 > 0) & (incidence > .25)
+        # Censor an independently measured foreground occluder, but count
+        # conflicting visible surfaces on the other side of the candidate.
+        usable[k] = valid & ((new > -3.) | (old > -3.))
+        gain[k] = np.minimum(np.abs(old), 5.) - np.minimum(np.abs(new), 5.)
+        wins[k] = (usable[k] & (np.abs(new) < 2.75) & (gain[k] > .08)
+                   & (np.abs(new)+.08 < np.abs(original)))
+    independent = _independent(views, target, usable)
+    count = independent.sum(axis=0)
+    votes = (wins & independent).sum(axis=0)
+    improvement = (gain*independent).sum(axis=0)
+    return (votes >= np.maximum(3, .55*count)) & (improvement > .12*count)
+
+
+def _multiscale(views, xyz, normals, edge, locked, i, j, baseline):
+    cosine = np.maximum(np.einsum("ij,ij->i", normals[i], normals[j]), 0.)
+    weight = cosine**4
+    weight /= np.maximum(np.bincount(i, weight, minlength=len(xyz))[i], 1.e-12)
+    affinity = csr_matrix((weight, (i, j)), shape=(len(xyz), len(xyz)))
+    direction = _unit(.5*normals + .5*(affinity @ normals))
+    signed = _search(views, xyz, direction, edge, locked, affinity)
+    proposed = direction*signed[:, None]
+    diff = np.linalg.norm(proposed-baseline, axis=1)
+    ids = np.flatnonzero((signed != 0) & (diff > .10*edge))
+    if not len(ids):
+        return baseline
+    accepted = _verify(views, xyz[ids], direction[ids], baseline[ids], proposed[ids])
+    use = np.zeros(len(xyz), bool)
+    use[ids[accepted]] = True
+    # Suppress isolated spikes without filling any unsupported neighbors.
+    agreement = use[j] & (signed[i]*signed[j] > 0) & (cosine > .4)
+    connected = np.bincount(i, agreement, minlength=len(xyz))
+    use &= connected >= np.where(np.abs(signed) > 3.*edge, 2, 1)
+    return np.where(use[:, None], proposed, baseline)
+
+
+def fit_surface(field, patch, *, max_views=12, multiscale=False):
     """Return float64 XYZ displacements, zero for locked or unverified vertices.
 
     Use an AdaptiveSurface field with strict camera exclusion when measuring
     a held-out experiment. Photo-only views can never vote for a correction.
+    Set multiscale=True for a second search across nearby depth discontinuities.
+    Compare against withheld images before accepting those broader moves.
     """
     if type(max_views) is not int or max_views < 3:
         raise ValueError("Normal fitting requires at least three views")
@@ -156,4 +277,6 @@ def fit_surface(field, patch, *, max_views=12):
                        & (np.abs(residual)+.025*pixel < errors[k, ids]))
         votes = _independent(views, moved, wins).sum(axis=0)
         delta[ids[votes < np.maximum(3, .6*use[:, ids].sum(axis=0))]] = 0.
+    if multiscale:
+        return _multiscale(views, xyz, normals, edge, locked, i, j, delta)
     return delta

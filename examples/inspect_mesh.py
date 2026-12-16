@@ -46,13 +46,32 @@ def resources(base, manifest, three, light=None, edits=None):
         from meshsplat.edit_stream import EditReader
         from meshsplat.lod import Reader
 
-        package = EditReader(Reader(base, manifest), edits)
+        if edits.stat().st_size > 32 << 20:
+            raise ValueError("Edit index exceeds 32 MiB")
         data = edits.read_bytes()
+        doc = json.loads(data)
+        if doc.get("layout") == "pages-v1":
+            if (doc.get("format") != "MVD2" or doc.get("baseSha256") != transfer["sha256"]
+                    or doc.get("parentSha256") != config["index"]["sha256"]
+                    or doc.get("directory", {}).get("url") != "edit-pages.bin"):
+                raise ValueError("Choose the paged edits for this exact detail package")
+            folder = edits.resolve().parent
+            for file in [doc["directory"], *doc["bundles"]]:
+                name = file["url"]
+                if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,187}\.bin", name):
+                    raise ValueError("Expected a local edit bundle filename")
+                path = (folder/name).resolve()
+                key = "data/topology/"+name
+                if key in paths or path.parent != folder or path.stat().st_size != file["bytes"]:
+                    raise ValueError("Invalid local edit bundle")
+                paths[key] = path
+        else:
+            package = EditReader(Reader(base, manifest), edits)
+            for file in package.manifest["bundles"]:
+                paths["data/topology/"+file["url"]] = package._path(file)
         config["topology"] = dict(format="MVD2", bytes=len(data),
                                   sha256=hashlib.sha256(data).hexdigest())
         paths["edits.json"] = data
-        for file in package.manifest["bundles"]:
-            paths["data/topology/"+file["url"]] = package._path(file)
     if light is not None:
         spec = json.loads(Path(str(light)+".json").read_bytes())
         if spec["baseSha256"] != transfer["sha256"] or light.stat().st_size != spec["bytes"]:
@@ -130,7 +149,7 @@ def main():
     parser.add_argument("base", type=Path)
     parser.add_argument("manifest", type=Path)
     parser.add_argument("--light", type=Path, help="Optional .mvl with adjacent .mvl.json")
-    parser.add_argument("--edits", type=Path, help="Optional MVD2 manifest for this exact MVD1 package")
+    parser.add_argument("--edits", type=Path, help="Optional MVD2 manifest or paged index for this MVD1 package")
     parser.add_argument("--three", type=Path, required=True, help="Three.js r180 build directory")
     parser.add_argument("--port", type=int, default=0)
     args = parser.parse_args()

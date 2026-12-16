@@ -189,7 +189,7 @@ async function run() {
     equal(pixel(draw(two,amount),50,52),color,'Photo blend');
   }
   equal(pixel(draw(two),142,140),[170,200,30],'Photo chart index');
-  checkEditDraw(draw,two,data2,style);
+  await checkEditDraw(draw,two,data2,style,renderer,scene,camera);
   const mask={hidden:Uint8Array.of(0,1,0,0),count:1};
   const kept=patchDrawIndex(mask,page.userData.mvdLayout,data2,two.triangles);
   two.mesh.geometry.setIndex(new THREE.BufferAttribute(kept,1));
@@ -423,7 +423,7 @@ async function litGrid(renderer,draw,style) {
   return {counts,frames,mean,peak,diff,shadows:light.shadowDraws};
 }
 
-function checkEditDraw(draw,gpu,data,style){
+async function checkEditDraw(draw,gpu,data,style,renderer,scene,camera){
   const original=gpu.mesh.geometry;
   function replacement(face){
     const corners=[0,0,65535,0,0,65535];
@@ -437,7 +437,13 @@ function checkEditDraw(draw,gpu,data,style){
   const xyz=[0,1,2].map(i=>pullCorner(data,i).position);
   const point=[0,1].map(k=>Math.floor(size*xyz.reduce((s,p)=>s+p[k],0)/3));
   const before=pixel(draw(gpu),...point);
-  const options={step:.02,extent:[1,1,1],precision:true};
+  const showConfidence={value:0};
+  const options={step:.02,extent:[1,1,1],precision:true,showConfidence};
+  function coverage(tint,base,label){
+    showConfidence.value=1;
+    equal(pixel(draw(gpu),...point),tint.map((x,k)=>.8*x*255+.2*base[k]),label,2);
+    showConfidence.value=0;
+  }
   const a=createEditView(THREE,gpu,replacement(0),options);
   const b=createEditView(THREE,gpu,replacement(1),options);
   const inspect={value:0};
@@ -451,10 +457,21 @@ function checkEditDraw(draw,gpu,data,style){
     shader.fragmentShader='varying float checkDelta; uniform float checkEdit;\n'+shader.fragmentShader.replace(
       '// MVD_FRAGMENT_BEFORE_TINT','if(checkEdit>0.)diffuseColor.rgb=vec3(checkDelta*10.);');
   };
+  // The scheduler normally runs between frames, outside the offscreen
+  // render pass. Preparation must compile the actual draw variant.
+  const target=renderer.getRenderTarget();
+  renderer.setRenderTarget(null);
+  await Promise.all([a.prepare(renderer,camera,scene),b.prepare(renderer,camera,scene)]);
+  check(renderer.getRenderTarget()===null,'Preparation leaked a render target');
+  check(!a.mesh.visible&&!b.mesh.visible&&gpu.mesh.geometry===original,'Preparation changed visibility');
+  renderer.setRenderTarget(target);
+  const prepared=renderer.info.programs.length;
   a.setAmount(.5);b.setAmount(1);
   equal(pixel(draw(gpu),...point),before.map((c,k)=>(c+(k===0?255:0))*.5),'Edit half blend',2);
+  check(renderer.info.programs.length===prepared,'Edit compiled on the first visible frame');
   a.setAmount(1);
   equal(pixel(draw(gpu),...point),[255,0,0],'Measured color');
+  coverage([.03,.82,.16],[255,0,0],'Sampled color coverage');
   b.dispose();
   equal(pixel(draw(gpu),...point),[255,0,0],'Disjoint edit retired');
   inspect.value=1;
@@ -477,9 +494,13 @@ function checkEditDraw(draw,gpu,data,style){
   check(gpu.mesh.children.length===0,'Leaked edit mesh');
   const hole=createEditView(THREE,gpu,{
     remove:Uint32Array.of(0),anchors:new Uint32Array(),sources:new Uint32Array(),
-  });
+  },{showConfidence});
+  await hole.prepare(renderer,camera,scene);
+  const preparedOpening=renderer.info.programs.length;
   hole.setAmount(.35);
   equal(pixel(draw(gpu),...point),before,'Retiring triangle centroid');
+  coverage([.95,.08,.4],before,'Opening coverage');
+  check(renderer.info.programs.length===preparedOpening,'Opening compiled during transition');
   hole.setAmount(1);
   equal(pixel(draw({...gpu,triangles:gpu.triangles-1}),...point),[0,0,0],'Removed face');
   hole.setAmount(.35);
@@ -493,7 +514,11 @@ function checkEditDraw(draw,gpu,data,style){
   for(const t of [.1,.65,1,.65,0]){
     chartOnly.setAmount(t);chartOnly.setPrecision(t);
     equal(pixel(draw(gpu),...point),before,'Zero-confidence edit changed chart exposure');
+    if(t===1)coverage([.02,.65,.95],before,'Geometry-only coverage');
   }
+  showConfidence.value=1;
+  equal(pixel(draw(gpu),...point),before,'Inactive edits tinted the original patch');
+  showConfidence.value=0;
   chartOnly.dispose();
 }
 

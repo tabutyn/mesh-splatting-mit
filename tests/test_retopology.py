@@ -11,7 +11,7 @@ from meshsplat.edit_stream import apply_edits, origins, split_precision
 from meshsplat.edit_validation import filter_edits
 from meshsplat.lod_patch import Patch
 from meshsplat.retopology import _adjacency, _cut, _normal, build_edits
-from meshsplat.surface_edits import surface_edits
+from meshsplat.surface_edits import _guard, surface_edits
 
 
 def _board(n=9):
@@ -107,6 +107,18 @@ def test_depth_confirmation_checks_other_views_and_ignores_occluders():
     assert not filter_edits(p, edits, views(5.))
     assert not filter_edits(p, edits, views(1.))
     assert not filter_edits(p, edits, views(4.8)[:1])
+
+
+def test_fold_cascade_does_not_discard_unrelated_measurements():
+    xyz = np.array([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.],
+                    [2., 0., 0.], [3., 0., 0.], [2., 1., 0.]])
+    faces = np.arange(6).reshape(2, 3)
+    codes = np.zeros((6, 3), np.int32)
+    codes[1, 0] = -(1 << 26)
+    codes[3, 2] = 17
+    _guard(xyz, faces, codes, .004)
+    assert not codes[:3].any()
+    assert codes[3, 2] == 17
 
 
 def test_surface_ranges_weld_all_borders_and_survive_partial_precision():

@@ -163,6 +163,76 @@ original when the evidence is inconclusive. The fitting routine does not
 create new connectivity, so it complements the separate island and opening
 proposals above.
 
-Run `python -m pytest -q tests/test_adaptive_surface.py tests/test_surface_fit.py tests/test_multiview.py`
+### Resolving a measured depth step
+
+Use `fit_surface(field, patch, multiscale=True)` to test a wider range of
+displacements after the initial fit. This optional pass searches 25 positions
+along a locally averaged normal, with denser samples near the parent. Its
+range is limited by local edge length, camera distance and depth resolution.
+Each hypothesis projects into the individual calibrated depth maps. Sampling
+one depth layer at a time avoids averaging the two sides of a silhouette.
+Nearer occluders and contradictory free-space observations are treated
+differently.
+
+The search aggregates **scores** across one and two rings of neighboring
+triangles. It then refines the best depth and reprojects it. At least three
+independent views must agree with the measured layer and show a gain over
+both the parent and the initial fit. Isolated changes are discarded, and the
+perimeter remains fixed. The result is still a displacement array, with no
+new vertices or generated texture.
+
+Wider searches can resolve more depth steps and can also fit an unrelated
+layer. Compare depth error, silhouette agreement and missed rays against
+unused views. The narrower fit is the default.
+
+### Encoding tree crowns
+
+Begin with an existing MVM base mesh, its two-level MVD1 package, the
+calibration used to produce it and masked depth maps. For a clean evaluation,
+exclude the same test images from both stereo and fitting. Supply a JSON list
+of image names relative to the calibrated scene. Omit both exclusion flags
+for a run that uses every camera.
+
+```sh
+meshsplat-depth scene --out runs/depth-fine --max-side 1024 --planes 256 --supports 4 --exclude-file test-views.json
+python -m meshsplat.canopy runs/scene.mvm runs/stream/manifest.json scene runs/depth-fine --transform runs/textured/bake.json --out runs/crowns --exclude-file test-views.json
+```
+
+The transform carries the scale and offset of the baked mesh. Omit it if
+the scene and mesh already share coordinates. For the first command the
+CPU is the default. A CUDA installation can also use `--backend cuda`.
+The geometric fit consumes the validity mask in the depth archives and
+does not need to reopen the original RGB frames. Use depth maps that
+already exclude masked pixels.
+
+By default the encoder prioritizes L2 tiles where at least 75% of sampled
+chart pixels pass an excess-green test. The chart helps choose where to
+spend computation. Color never determines a point's location or height.
+This heuristic can miss leafless trees and select grass or moss. Use
+`--minimum-green 0` for all eligible tiles, including untextured data.
+`--minimum-observations` sets a lower bound on observed L2 edges.
+
+After the multiscale fit, motions below `--min-motion` times the original
+tile edge scale are discarded. For two stationary faces, the edge fitter
+checks their shared midpoint and both new slopes in at least three
+independent cameras. The two faces split together and reuse their own
+photo coordinates. Each accepted split adds one sample and two triangles.
+It needs a measured improvement over interpolation. No operation in this
+encoder removes a layer, invents a branch or synthesizes a texture.
+The mesh can still bridge gaps smaller than the observed depth footprint.
+
+`--step` sets fine precision in mesh units, by default 0.006. A coarse record
+uses four times that step. Subsequent ranges refine its coordinates. The
+fold check tests the entire transition, including reversals. If a local
+fold persists, it pins just the affected corners and rechecks adjacent faces.
+
+The command verifies the local package and prints a descriptor for
+`index.json`. Serve that file, `edit-pages.bin` and the listed edit bundles
+with HTTP range support. Keep `manifest.json` for offline verification and
+[compare the decoded result](inspector.md) before publishing. The default
+12-row pages are independent, so the viewer can request nearby changes
+without decoding all preceding tiles.
+
+Run `python -m pytest -q tests/test_canopy.py tests/test_adaptive_surface.py tests/test_surface_fit.py tests/test_multiview.py`
 for synthetic checks including biased depths, separate layers, occlusion,
 camera exclusion, graph cuts, normal correction and boundary preservation.

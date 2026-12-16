@@ -53,13 +53,18 @@ After [encoding MVD2 edits](edits.md), add their index to the command.
 python examples/inspect_mesh.py runs/scene.mvm runs/stream/manifest.json --edits runs/edits/manifest.json --three build/inspector/node_modules/three/build
 ```
 
+For a [paged directory](edits.md#stream-the-directory-by-tile), pass
+`--edits runs/web-edits/index.json`. The inspector fetches the relevant
+directory page when its tile reaches L2. Nearby tiles can reuse that page.
+
 Zoom to L2 and use **Topology detail** to expose a prefix of the edits.
 At zero the original L2 is visible. At 100% the inspector requests all
 available coarse draws and their optional precision ranges. Scrubbing
 backwards reuses the resident draws. Leaving L2 releases them. The panel
 shows resident ranges and cumulative bytes including the edit index.
-**Edit confidence** tints measured faces and marks opening triangles
-during their collapse. The wireframe and displaced-vertex controls also
+**Edit coverage** shows geometry-only edits in cyan and edits with sampled
+color in green. Pink marks opening triangles during their collapse. Unedited
+faces retain their original appearance. The wireframe and displaced-vertex controls also
 apply to edits. This development tool can request every nearby edit.
 Set explicit byte and residency limits when integrating a production viewer.
 

@@ -121,3 +121,28 @@ gap.setAmount(1);
 assert(large.mesh.geometry.index.array instanceof Uint32Array);
 assert.equal(large.mesh.geometry.drawRange.count,65997);
 gap.dispose();inserted.dispose();
+
+// Camera cancellation releases ownership immediately. A pending Three.js
+// compile still needs currentProgram on the material until its final poll.
+const aborted=createEditView(THREE,gpu,batch(1),opts);
+const waiting=[];
+const renderer={
+  getRenderTarget:()=>null,
+  compileAsync:()=>new Promise((resolve,reject)=>waiting.push({resolve,reject})),
+};
+const first=aborted.prepare(renderer,{},{}),second=aborted.prepare(renderer,{},{});
+assert.equal(gpu.mesh.geometry,original);
+aborted.dispose();aborted.dispose();
+assert.equal(gpu.mesh.children.size,0);
+assert.equal(aborted.mesh.geometry.disposed,true);
+assert.equal(aborted.records.disposed,true);
+assert.equal(aborted.mesh.material.disposed,undefined);
+const next=createEditView(THREE,gpu,batch(1),opts);
+waiting[0].resolve();
+await assert.rejects(first,/disposed edit view/);
+assert.equal(aborted.mesh.material.disposed,undefined);
+waiting[1].reject(Error('driver cancelled'));
+await assert.rejects(second,/driver cancelled/);
+assert.equal(aborted.mesh.material.disposed,true);
+await assert.rejects(aborted.prepare(renderer,{},{}),/disposed edit view/);
+next.dispose();

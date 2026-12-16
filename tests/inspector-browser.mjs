@@ -57,9 +57,23 @@ try {
   assert.ok(ranges.some(x => x.startsWith('geometry-')) && ranges.some(x => x.startsWith('photo-')));
   if (process.argv[3]==='edits') {
     assert.ok(ranges.some(x=>x.startsWith('topology/')));
+    if (process.argv[4]==='paged') {
+      assert.ok(ranges.includes('topology/edit-pages.bin'));
+      assert.ok(ranges.some(x=>x.startsWith('topology/edits-')));
+    }
     assert.ok(await byId('edits').isVisible());
+    assert.ok(!await byId('editKey').isVisible());
+    await byId('area').check();
     await byId('editColors').check();
+    assert.ok(await byId('editKey').isVisible());
+    assert.match(await byId('editKey').textContent(), /Cyan.*geometry only.*Green.*sampled color.*Pink.*opening.*Untinted.*unedited/);
+    assert.ok(!await byId('area').isChecked() && !await byId('legend').isVisible());
+    await byId('levels').check();
+    assert.ok(!await byId('editColors').isChecked() && !await byId('editKey').isVisible());
+    await byId('editColors').check();
+    assert.ok(!await byId('levels').isChecked());
     await byId('wire').check();
+    assert.ok(await byId('editKey').isVisible());
     for (const value of ['0','55','100']) {
       await byId('editPhase').fill(value);
       assert.equal(await byId('editPercent').textContent(),value+'%');

@@ -139,6 +139,19 @@ function wireShader(shader,child,wire) {
 }
 
 const installed=new WeakMap();
+// Render targets select different Three.js colour-space programs. Remember
+// which pass draws this scene, including when an earlier LOD is on screen.
+const scenePasses=new WeakMap();
+
+export function patchRenderTarget(renderer,scene) {
+  const pass=scenePasses.get(scene);
+  return pass?.renderer===renderer?pass.target:renderer.getRenderTarget();
+}
+
+function rememberPass(renderer,scene) {
+  const target=renderer.getRenderTarget(),pass=scenePasses.get(scene);
+  if(pass?.renderer!==renderer||pass.target!==target)scenePasses.set(scene,{renderer,target});
+}
 
 /** Install once on a chart-expanded base or preview material, after its
  * other style hooks. An index may reorder whole triples for page coverage. */
@@ -295,6 +308,7 @@ export function createGpuPatch(THREE,data,{page,level,texture,fallback,style={}}
   geometry.boundingSphere=page.geometry?.boundingSphere?.clone()??null;
   const material=new THREE.MeshBasicMaterial({map,side:THREE.DoubleSide,toneMapped:false});
   const mesh=new THREE.Mesh(geometry,material);
+  mesh.onBeforeRender=rememberPass;
   mesh.frustumCulled=false;
   mesh.visible=false;
   const uniforms={

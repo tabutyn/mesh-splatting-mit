@@ -1,6 +1,6 @@
 // Optional, opaque replacement geometry. The canonical patch retains its
 // records, atlas and original index for the entire lifetime of an edit.
-import {compilePullShader} from './multiview-gpu.mjs';
+import {compilePullShader,patchRenderTarget} from './multiview-gpu.mjs';
 
 const check=(ok,message)=>{if(!ok)throw Error('MVD2: '+message);};
 const owners=new WeakMap();
@@ -102,7 +102,10 @@ uniform float mvdShowConfidence;
 const shade=`
 diffuseColor.rgb=diffuseColor.rgb*(1.-mvdEditColor.a*mvdEditPhotoWeight)+mvdEditColor.rgb*mvdEditPhotoWeight;
 if(mvdShowConfidence>0.5) {
-  vec3 tint=mvdConfidence<0.?vec3(.83,.14,.46):mix(vec3(1.,.26,.03),vec3(.03,.87,.62),mvdConfidence);
+  // The stored byte weights sampled color. Zero still represents a measured
+  // geometry edit and says nothing about the quality of its reconstruction.
+  vec3 tint=mvdConfidence<0.?vec3(.95,.08,.4):
+            mvdConfidence>0.?vec3(.03,.82,.16):vec3(.02,.65,.95);
   diffuseColor.rgb=mix(diffuseColor.rgb,tint,.8);
 }
 // MVD_FRAGMENT_BEFORE_TINT
@@ -277,7 +280,37 @@ export function createEditView(THREE,gpu,batch,{
   mesh.onBeforeRender=()=>{material.map=parent.material.map;};
   parent.add(mesh);
   owners.set(parent,state);
-  let disposed=false,ready=false;
+  let disposed=false,ready=false,preparing=0;
+  // Compile while the original draw is still complete. In particular the
+  // removal program must be ready *before* the backing surface settles.
+  // compileAsync captures the pass synchronously, then polls the driver.
+  async function prepare(renderer,camera,scene){
+    check(!disposed,'disposed edit view');
+    if(!renderer.compileAsync||!camera)return;
+    if(!scene){
+      scene=parent;
+      while(scene.parent)scene=scene.parent;
+    }
+    const previous=renderer.getRenderTarget();
+    const target=patchRenderTarget(renderer,scene);
+    const face=renderer.getActiveCubeFace?.(),mip=renderer.getActiveMipmapLevel?.();
+    preparing++;
+    try{
+      let pending;
+      try{
+        if(target!==previous)renderer.setRenderTarget(target);
+        pending=renderer.compileAsync(mesh,camera,scene);
+      }finally{
+        if(target!==previous)renderer.setRenderTarget(previous,face,mip);
+      }
+      await pending;
+      check(!disposed,'disposed edit view');
+    }finally{
+      // Three polls the material's currentProgram until linking completes.
+      // A camera change can detach this edit in the middle of that poll.
+      if(--preparing===0&&disposed)material.dispose();
+    }
+  }
   function installPrecision({delta},fineStep){
     check(!disposed&&precision&&!ready&&delta.length===3*n&&fineStep===step/4,
       'invalid precision target');
@@ -318,9 +351,10 @@ export function createEditView(THREE,gpu,batch,{
     disposed=true;
     state.release(ids);
     mesh.removeFromParent();
-    geometry.dispose();material.dispose();records.dispose();
+    geometry.dispose();records.dispose();
+    if(!preparing)material.dispose();
   }
-  return {mesh,records,setAmount,installPrecision,setPrecision,dispose,bytes:array.byteLength,removed,added,removal,
+  return {mesh,records,prepare,setAmount,installPrecision,setPrecision,dispose,bytes:array.byteLength,removed,added,removal,
     get deltaTriangles(){return (mesh.visible?added:0)-(amount.value>0?removed:0);},
     get sharedBytes(){return state.indexBytes+state.originalBytes;},
     get precisionAmount(){return fine.value;},get amount(){return amount.value;}};

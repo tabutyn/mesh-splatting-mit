@@ -61,7 +61,8 @@ output,#stats{font:12px/1.6 ui-monospace,monospace;white-space:pre-line;color:#8
   <div id="edits" hidden>
     <label for="editPhase">Topology detail <output id="editPercent">100%</output></label>
     <input type="range" id="editPhase" min="0" max="100" step="1" value="100">
-    <label><input type="checkbox" id="editColors">Edit confidence</label>
+    <label><input type="checkbox" id="editColors" aria-describedby="editKey">Edit coverage</label>
+    <p id="editKey" hidden>Cyan · geometry only<br>Green · geometry + sampled color<br>Pink · opening a gap<br>Untinted · unedited</p>
     <p id="editStats">Zoom to L2 to stream edits.</p>
   </div>
 </fieldset>
