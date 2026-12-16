@@ -6,6 +6,12 @@ GLB. This independent [MIT-licensed](LICENSE) implementation uses NumPy,
 SciPy, Pillow and scikit-image. Optional CUDA kernels accelerate multiview
 stereo, geometry gradients, appearance fitting and photo projection.
 
+**Reconstructing roads from a vehicle?** The [calibrated drive guide](docs/drives.md)
+accepts posed camera rigs, moving monocular cameras and KITTI odometry
+sequences. Try `python -m meshsplat.drive_demo --out runs/road` after
+installing the multiview dependencies to build a textured road from eight
+synthetic images and measure its height error.
+
 ![Same held-out camera with vertex shading, residual face texture, and ray-traced target](docs/comparison.png)
 
 **Left to right** · Vertex shading alone, fitted face texture, reference.
@@ -106,6 +112,9 @@ in the source tree loads authenticated base segments and the same
 refinements using standard browser APIs. See the [worker example](docs/streaming.md#browser-worker)
 and [reversible geometry transitions](docs/streaming.md#smooth-level-changes)
 for moving between levels without drawing overlapping surfaces.
+The [fine-detail stream](docs/streaming.md#stream-fine-detail) can publish
+verified geometry levels and photo bands while the same HTTP response is
+still downloading.
 To try both levels on a generated scene, follow the
 [end-to-end example](docs/lod.md#try-both-levels-without-a-dataset).
 The [camera selection example](docs/lod.md#choose-detail-from-a-perspective-camera)

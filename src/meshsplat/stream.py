@@ -202,6 +202,9 @@ class StreamReader(Reader):
                     or not _int(entry.get("offset"), 0, bundle["bytes"]-entry["bytes"])
                     or not _sha(entry.get("sha256"))):
                 raise ValueError("Invalid photo range metadata")
+            if "codec" in entry:
+                from .detail_stream import decode_photo
+                return decode_photo(self._range(entry), entry)
             with Image.open(BytesIO(self._range(entry)), formats=["WEBP"]) as image:
                 if image.size != (w, h) or getattr(image, "n_frames", 1) != 1:
                     raise ValueError("Photo does not match metadata")

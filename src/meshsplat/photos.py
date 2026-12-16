@@ -771,7 +771,7 @@ def pack(path, geometry, samples, dest, *, coarse=8, quality=86, limit=96_000_00
 
 
 def verify(manifest):
-    """Check the complete WebP ranges, not just the enclosing files."""
+    """Check each complete texture range as well as the enclosing files."""
     manifest = Path(manifest)
     if manifest.stat().st_size > 32 << 20:
         raise ValueError("Manifest exceeds 32 MiB")
@@ -815,6 +815,10 @@ def verify(manifest):
                 bits = stream.read(t["bytes"])
                 if len(bits) != t["bytes"] or hashlib.sha256(bits).hexdigest() != t["sha256"]:
                     raise ValueError("Corrupt image range")
+                if "codec" in t:
+                    from .detail_stream import decode_photo
+                    decode_photo(bits, t).close()
+                    continue
                 with Image.open(BytesIO(bits), formats=["WEBP"]) as image:
                     if image.size != (t["width"], t["height"]) or getattr(image, "n_frames", 1) != 1:
                         raise ValueError("Texture metadata differs from the actual image")

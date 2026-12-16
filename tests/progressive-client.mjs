@@ -42,7 +42,8 @@ if(expected.overview){
   const page=overviewPage(model,0,true);
   for(let i=0;i<h.faces;i++)for(const tap of model.support){
     const p=((tap>>>2)*page.width+4*i+(tap&3))*4;
-    assert.deepEqual([...page.pixels.subarray(p,p+3)],expected.rgb[i][tap]);
+    for(let j=0;j<3;j++)
+      assert(Math.abs(page.pixels[p+j]-expected.rgb[i][tap][j])<=expected.tolerance);
   }
   assert.equal(page.xyz.length,h.faces*9);
   assert.equal(page.uv.length,h.faces*6);

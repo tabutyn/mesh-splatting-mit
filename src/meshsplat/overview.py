@@ -39,8 +39,10 @@ def _ranges(data, layout, limit):
     return ranges
 
 
-def encode_overview(source, dest, *, range_bytes=2 << 20):
-    """Keep the input's integer position grid, face IDs and supported RGB taps."""
+def encode_overview(source, dest, *, range_bytes=2 << 20, color_step=1):
+    """Keep grid and face IDs. Quantize chart corrections in RGB code units."""
+    if type(color_step) is not int or not 1 <= color_step <= 8:
+        raise ValueError("Expected an integer color step from 1 to 8")
     if not 0 < range_bytes <= 8 << 20:
         raise ValueError("Expected a range target up to 8 MiB")
     src, dest = Path(source), Path(dest)
@@ -72,7 +74,7 @@ def encode_overview(source, dest, *, range_bytes=2 << 20):
     counts = np.bincount(mesh.faces.ravel(), minlength=n)
     for corner, (y, x) in enumerate(((0, 0), (0, 3), (3, 0))):
         np.add.at(colors, mesh.faces[:, corner], charts[:, y, x])
-    colors = np.rint(colors / np.maximum(1, counts[:, None]))
+    colors = color_step * np.rint(colors / np.maximum(1, counts[:, None]) / color_step)
     residual = np.empty_like(charts, dtype=np.float32)
     y, x = np.indices((4, 4))
     basis = np.stack((3 - x - y, x, y), axis=-1) / 3
@@ -81,7 +83,8 @@ def encode_overview(source, dest, *, range_bytes=2 << 20):
         prediction = np.einsum("yxk,fkc->fyxc", basis, colors[mesh.faces[cut]])
         residual[cut] = (charts[cut] - prediction) / 255
     model = Model(mesh, colors[:, None] / 255, residual, [0, 0, 0])
-    layout = pack(model, dest, step=1/255, bits=3, block=BLOCK)
+    bits = max(1, 3 - (color_step.bit_length()-1))
+    layout = pack(model, dest, step=color_step/255, bits=bits, block=BLOCK)
     data = dest.read_bytes()
     return dict(format="MSP1", sourceSha256=base.sha256, sha256=sha256(data).hexdigest(),
                 vertices=n, triangles=m, min=header["min"], extent=header["extent"],

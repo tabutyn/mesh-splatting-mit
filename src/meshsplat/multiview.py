@@ -95,7 +95,12 @@ def sweep(scene: Path, output: Path, *, max_side=512, planes=128, supports=4,
         raise ValueError("Expected at least one reference image")
     source_ids = np.array([i for i, f in enumerate(original) if f.name not in exclude], np.int32)
     frames = [original[i] for i in source_ids]
-    pairs = Pairs(frames, points)
+    drive = scene / "drive.json"
+    if drive.is_file():
+        from .drive import DrivePairs
+        pairs = DrivePairs(frames, json.loads(drive.read_text(encoding="utf8")))
+    else:
+        pairs = Pairs(frames, points)
     output.mkdir(parents=True, exist_ok=True)
     if any(output.glob("*.npz")) or (output / "depths.json").exists():
         raise ValueError("Use an empty output directory to avoid mixing stereo runs")

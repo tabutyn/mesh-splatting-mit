@@ -51,11 +51,12 @@ def test_python_and_browser_match(tmp_path, terms, r, bits):
     check(path, 1/2048, layout.base_bytes, layout.coarse_bytes)
 
 
-def test_overview_preserves_source_grid_and_reachable_texels(tmp_path):
+@pytest.mark.parametrize("step", [1, 4])
+def test_overview_preserves_source_grid_and_reachable_texels(tmp_path, step):
     atlas = np.random.default_rng(12).integers(0, 256, (12, 12, 3), dtype=np.uint8)
     src, path = tmp_path / "stage.mvm", tmp_path / "overview.msp"
     webmesh(Surface(mesh(), 4, [Image.fromarray(atlas)]), src, limit=6, predict=True)
-    desc = encode_overview(src, path, range_bytes=64)
+    desc = encode_overview(src, path, range_bytes=64, color_step=step)
     assert sum(row["bytes"] for row in desc["ranges"]) == desc["bytes"]
     with src.open("rb") as f:
         _, length = struct.unpack("<4sI", f.read(8))
@@ -65,4 +66,5 @@ def test_overview_preserves_source_grid_and_reachable_texels(tmp_path):
         for page in header["pages"]:
             im = Image.open(BytesIO(f.read(page["bytes"]))).convert("RGB")
             rgb.append(np.asarray(im)[1:5, 1:5].reshape(-1, 3).tolist())
-    check(path, 1/255, desc["baseBytes"], desc["coarseBytes"], overview=desc, rgb=rgb)
+    check(path, step/255, desc["baseBytes"], desc["coarseBytes"], overview=desc, rgb=rgb,
+          tolerance=step//2)

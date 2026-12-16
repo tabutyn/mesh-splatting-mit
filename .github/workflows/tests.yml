@@ -24,12 +24,14 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - if: runner.os != 'Windows'
-        run: python -m pip install ".[test]"
+        run: python -m pip install ".[test,stream]"
       - if: runner.os == 'Windows'
-        run: python -m pip install ".[test,cpu]"
+        run: python -m pip install ".[test,cpu,stream]"
       - run: python -m pytest -q
       - run: meshsplat demo --width 384 --steps 0 --out runs/demo
       - run: meshsplat survey --help
+      - run: python -m meshsplat.drive_demo --out runs/road-demo
+      - run: meshsplat-drive runs/road-demo/input/rig.json --out runs/road-import --window 0.15 --near 2.3 --far 15
       - run: meshsplat-depth runs/demo/scene --out runs/depths --max-side 96 --planes 48
       - run: meshsplat-fuse runs/demo/scene runs/depths --out runs/fused --voxel-size 0.05
       - run: meshsplat-bake runs/demo/scene runs/fused/mesh.npz --out runs/textured
@@ -56,6 +58,9 @@ jobs:
       - run: meshsplat-photos pack runs/scene.mvm runs/detail/manifest.json runs/samples --out runs/stream
       - run: meshsplat-photos verify runs/stream/manifest.json
       - run: meshsplat-lod verify runs/scene.mvm runs/stream/manifest.json
+      - run: meshsplat-detail-stream runs/scene.mvm runs/stream/manifest.json --out runs/packed
+      - run: meshsplat-lod verify runs/scene.mvm runs/packed/manifest.json
+      - run: meshsplat-photos verify runs/packed/manifest.json
       - name: Check both measured levels and image delivery
         run: >-
           python -c "import json, pathlib;

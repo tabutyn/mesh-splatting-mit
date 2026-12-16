@@ -43,7 +43,10 @@ CUDA. The photo bake and directional fit both consume the same fused mesh.
    value of 3 the sample needs agreement from two distinct other cameras.
 4. **Surface extraction.** Backproject verified samples into 3D. Estimate
    camera-facing tangent planes and aggregate observations per camera per
-   voxel. In overlapping blocks, compute a weighted signed-distance field,
+   voxel. At grazing angles, check whether inverse depths change linearly
+   along the image rays before accepting a large depth gradient. This
+   preserves oblique surfaces without assuming a level road or a fixed up
+   axis. In overlapping blocks, compute a weighted signed-distance field,
    extract its supported zero crossings with marching cubes and join block
    boundaries. Remove components smaller than `--min-component` triangles.
    There is no preferred up axis. Vertical walls and multiple surfaces on

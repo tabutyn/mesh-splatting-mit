@@ -250,6 +250,17 @@ for(const item of expected.levels) {
   for(const id of current)marked.add(id);
 }
 assert((await captured.next()).done);
+const published=[];
+await client.streamTile(expected.id,{
+  open:async (...args)=>split(await read(...args),37),
+  onLevel:({level})=>published.push(level),
+  onPhoto:({bytes,layout,level,prefix})=>{
+    assert.equal(prefix,false);
+    assert.equal(sha(new Uint8Array(bytes)),layout.sha256);
+    published.push('photo'+level);
+  }
+});
+assert.deepEqual(published,[1,2,'photo2']);
 assert.equal(await client.photo(expected.id,0),null);
 for(const level of [1,2]) {
   const atlas=await client.photo(expected.id,level);
@@ -270,6 +281,12 @@ const firstRecord=wrongCount.tiles[expected.id].levels[0];
 firstRecord.movedEdges=firstRecord.movedEdges ? firstRecord.movedEdges-1 : 1;
 await assert.rejects(open(wrongCount).refinements(expected.id).next(),/count|residual/);
 const stalled=openDetail(header,source,expected.transfer,index,()=>new Promise(()=>{}));
+const interrupted=new AbortController();
+const stalledTile=stalled.streamTile(expected.id,{
+  signal:interrupted.signal, open:()=>new Promise(()=>{}), onLevel:()=>assert.fail('aborted')
+});
+interrupted.abort();
+await assert.rejects(bounded(stalledTile),{name:'AbortError'});
 const cancelRange=new AbortController();
 const range=stalled.refinements(expected.id,{signal:cancelRange.signal}).next();
 cancelRange.abort();

@@ -107,6 +107,24 @@ def _consistent(reference, neighbors, pitch, min_views):
     return z, y[use], x[use], points[use], support[use]
 
 
+def _tangent_depth(center, inner, outer, opposite, pitch):
+    """Keep steep gradients supported by a local plane, rejecting depth steps."""
+    # For a pinhole camera, inverse depth on a plane is affine in image
+    # coordinates. At a grazing angle a two-pixel change can exceed several
+    # voxels. Check the intervening ray and either half of the stencil before
+    # accepting it. All differences are relative to the center inverse depth.
+    slope = center / np.maximum(outer, 1e-10) - 1
+    mid = center / np.maximum(inner, 1e-10) - 1
+    reverse = center / np.maximum(opposite, 1e-10) - 1
+    error = np.abs(slope - 2 * mid)
+    magnitude = np.abs(slope)
+    coherent = ((inner > 0) & (magnitude <= .45) & (error <= .075)
+                & ((error < .75 * magnitude)
+                   | ((opposite > 0) & (np.abs(slope + reverse) < .75 * magnitude))))
+    nearby = np.abs(outer - center) < np.maximum(3 * pitch, .03 * center)
+    return np.where((outer > 0) & (nearby | coherent), outer, center)
+
+
 def _surfels(reference, neighbors, view, pitch, min_views):
     """Estimate camera-facing tangent planes from geometrically verified samples."""
     z, y, x, points, support = _consistent(reference, neighbors, pitch, min_views)
@@ -121,10 +139,11 @@ def _surfels(reference, neighbors, view, pitch, min_views):
         yp, ym = np.clip(y + dy, 0, c.height - 1), np.clip(y - dy, 0, c.height - 1)
         xp, xm = np.clip(x + dx, 0, c.width - 1), np.clip(x - dx, 0, c.width - 1)
         zp, zm = z[yp, xp], z[ym, xm]
-        tolerance = np.maximum(3 * pitch, 0.03 * z[y, x])
-        zp = np.where((zp > 0) & (np.abs(zp - z[y, x]) < tolerance), zp, z[y, x])
-        zm = np.where((zm > 0) & (np.abs(zm - z[y, x]) < tolerance), zm, z[y, x])
-        return _backproject(c, yp, xp, zp) - _backproject(c, ym, xm, zm)
+        mid_p = z[np.clip(y + dy//2, 0, c.height - 1), np.clip(x + dx//2, 0, c.width - 1)]
+        mid_m = z[np.clip(y - dy//2, 0, c.height - 1), np.clip(x - dx//2, 0, c.width - 1)]
+        plus = _tangent_depth(z[y, x], mid_p, zp, zm, pitch)
+        minus = _tangent_depth(z[y, x], mid_m, zm, zp, pitch)
+        return _backproject(c, yp, xp, plus) - _backproject(c, ym, xm, minus)
 
     normal = np.cross(tangent(2, 0), tangent(0, 2))
     normal /= np.maximum(np.linalg.norm(normal, axis=1, keepdims=True), 1e-15)

@@ -246,15 +246,19 @@ varying vec2 mvdBaseUv;
 `;
 const blendFragment = `
 #include <map_fragment>
-if (photoBlend < 1.) {
-  vec3 inherited = texture2D(previousMap,mvdPreviousUv).rgb;
+// Incomplete photo bands are transparent. The mesh itself stays opaque.
+float mvdAvailable = photoBlend * diffuseColor.a;
+if (mvdAvailable < 1.) {
+  vec4 mvdPrevious = texture2D(previousMap,mvdPreviousUv);
+  vec3 inherited = mvdPrevious.rgb;
   // L1 photos can finish downloading while the finer patch is visible.
   // Follow that same fade when travelling back through the L1 surface.
-  if (mvdParentBlend < 1.) {
-    inherited = mix(texture2D(mvdBaseMap,mvdBaseUv).rgb,inherited,mvdParentBlend);
+  if (mvdParentBlend * mvdPrevious.a < 1.) {
+    inherited = mix(texture2D(mvdBaseMap,mvdBaseUv).rgb,inherited,mvdParentBlend * mvdPrevious.a);
   }
-  diffuseColor.rgb = mix(inherited,diffuseColor.rgb,photoBlend);
+  diffuseColor.rgb = mix(inherited,diffuseColor.rgb,mvdAvailable);
 }
+diffuseColor.a = 1.;
 // MVD_FRAGMENT_BEFORE_TINT
 if (showMeshLevels > 0.5) {
   vec3 tint = mix(coarseColor,levelColor,splitAmount);

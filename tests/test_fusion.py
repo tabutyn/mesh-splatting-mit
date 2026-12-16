@@ -6,8 +6,20 @@ from PIL import Image
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 
-from meshsplat.fusion import _Map, _consistent, fuse
+from meshsplat.fusion import _Map, _consistent, _tangent_depth, fuse
 from meshsplat.core import Camera
+
+
+def test_grazing_tangent_preserves_planes_without_bridging_a_step():
+    # The first two rays follow the same oblique plane in opposite directions.
+    # The next two step to a second surface at either sample. The last two
+    # lack a reliable interior or endpoint depth.
+    center = np.full(6, 5.)
+    inner = np.array([5/.9, 5/1.1, 5, 5.3, 0, 5])
+    outer = np.array([5/.8, 5/1.2, 5.3, 5.3, 5/.8, 0])
+    opposite = np.array([5/1.2, 5/.8, 5, 5, 5/1.2, 5])
+    np.testing.assert_allclose(_tangent_depth(center, inner, outer, opposite, .03),
+                               [5/.8, 5/1.2, 5, 5, 5, 5])
 
 
 def _scene(root, bad_depth=False):

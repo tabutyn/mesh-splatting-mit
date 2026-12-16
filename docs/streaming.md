@@ -133,6 +133,7 @@ local package.
 ## Browser worker
 
 Serve [web/stream.mjs](../web/stream.mjs),
+[the range and photo decoder](../web/detail-stream.mjs),
 [its geometry decoder](../web/multiview-refinement-codec.mjs) and
 [the patch data module](../web/multiview-gpu-data.mjs) in the same
 directory. The decoder imports the data module in either rendering mode.
@@ -194,6 +195,71 @@ owns caching, eviction and disposal of staged and published GPU resources.
   `detailUv` and `fallbackUv` are quarter-texel integers. Divide their
   components by four times the corresponding image dimensions. Use a
   top-left origin. When image layouts match, both levels share `detailUv`.
+
+### Stream fine detail
+
+Start with a [photo-augmented MVD1 package](photos.md). Use a Pillow build
+with AVIF support for the encoder and Python photo reader.
+
+```sh
+python -m pip install -e ".[stream]"
+meshsplat-detail-stream runs/scene.mvm runs/stream/manifest.json --out runs/packed --workers 4 --min-psnr 36
+meshsplat-lod verify runs/scene.mvm runs/packed/manifest.json
+meshsplat-photos verify runs/packed/manifest.json
+```
+
+Publish the packed manifest and its bundles together. Update the trusted
+manifest size and digest. Build any [MVD2 edits](edits.md) against this
+final manifest because the parent digest changes. The packer places the
+original, independently hashed L1 and L2 geometry members next to one
+another when they fit. Tile order, geometry codes, positions and face IDs
+are preserved. A request for L1 alone still reads only L1.
+
+For each unique photo the encoder tries two independent AVIF images of
+complete chart rows. It strips the repeated one-pixel gutters, measures
+RGB PSNR on reachable chart taps, and keeps the original WebP if either
+quality or size savings would be insufficient. The comparison uses the
+decoded input WebP, so this is a lossy optimization. The CLI reports
+photo payload bytes before and after, excluding geometry and metadata.
+The optional overview setting `encode_overview(..., color_step=4)` separately
+quantizes color corrections in units of four 8-bit code values. The default
+step is one. Neither setting changes geometric precision.
+
+Use a module worker with the client from the example above. Serve strict
+HTTP 206 responses using identity encoding. `streamTile` needs the streaming
+`open` method on `httpsRanges` or an equivalent function returning a
+`ReadableStream<Uint8Array>`. The callbacks may be asynchronous. Here
+`publishGeometry`, `publishPhoto` and `decodeWebP` are application hooks.
+
+```js
+import {decodeBands} from "./web/detail-stream.mjs";
+
+const cache = new Map();
+async function streamNear(client, id, signal, publishGeometry, publishPhoto, decodeWebP) {
+  await client.streamTile(id, {
+    level: 2, signal, gpu: true, gpuCompact: true,
+    onLevel: patch => publishGeometry(id, patch),
+    async onPhoto({level, bytes, layout, prefix}) {
+      const image = layout.codec === "avif-rows-v1"
+        ? (await decodeBands(bytes, layout, {prefix, cache})).pixels
+        : await decodeWebP(bytes, layout);
+      signal.throwIfAborted();
+      await publishPhoto(id, level, image, prefix);
+    }
+  });
+}
+```
+
+Each geometry callback receives a complete verified patch before decoding
+the next level. The optional photo callback requests only the best chart
+at or below the requested level. For AVIF it receives the authenticated
+first band, then the authenticated full record from the same HTTP response.
+The first image uses zero alpha for missing charts. Keep the parent texture
+visible there until the replacement is ready. WebP produces one callback.
+If AVIF decoding is unavailable, keep the last verified texture. Retain the
+last good geometry on errors and cancel stale requests with an AbortSignal.
+The lower-level `readDetailRange` supports grouped requests across tiles.
+Cap in-flight work and GPU uploads per frame separately from network reads.
 
 ### Smooth level changes
 

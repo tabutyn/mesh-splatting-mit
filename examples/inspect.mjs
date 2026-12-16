@@ -32,6 +32,16 @@ async function range(name, start, count, total, signal) {
 }
 
 async function atlas(bytes, spec) {
+  if (spec.layout?.codec === 'avif-rows-v1') {
+    const {decodeBands} = await import('./detail-stream.mjs');
+    const {pixels} = await decodeBands(bytes,spec.layout);
+    const texture = new THREE.DataTexture(new Uint8Array(pixels.data.buffer),pixels.width,pixels.height);
+    texture.minFilter = texture.magFilter = THREE.LinearFilter;
+    texture.colorSpace = THREE.SRGBColorSpace;
+    texture.generateMipmaps = texture.flipY = false;
+    texture.needsUpdate = true;
+    return texture;
+  }
   const bitmap = await createImageBitmap(new Blob([bytes], {type:'image/webp'}),
     {imageOrientation:'none', premultiplyAlpha:'none', colorSpaceConversion:'none'});
   if (bitmap.width !== spec.width || bitmap.height !== spec.height) {

@@ -1,6 +1,7 @@
 // A renderer-independent reader. The application owns camera selection,
 // scheduling, cache lifetime, and upload of the yielded geometry or images.
 import {decodePatch, gzipStream, ParentTopologyCache} from './multiview-refinement-codec.mjs';
+import {readDetailRange,validateBands} from './detail-stream.mjs';
 
 function check(condition, message) {
   if (!condition) throw new Error(message);
@@ -246,7 +247,7 @@ export async function* readBase(stream, transfer,
 export function httpsRanges(manifestUrl) {
   const url = new URL(manifestUrl);
   check(url.protocol === 'https:' && !url.username && !url.password, 'Expected HTTPS');
-  return async (name, start, count, total, signal) => {
+  const open = async (name, start, count, total, signal) => {
     signal?.throwIfAborted();
     check(filename(name) &&
       integer(total, 1, 100000000) && integer(count, 1, total) && integer(start, 0, total-count),
@@ -262,8 +263,11 @@ export function httpsRanges(manifestUrl) {
       cancel(result.body);
       throw new Error('Expected matching HTTP 206 range');
     }
-    return exact(result.body,count,signal);
+    return result.body;
   };
+  const read = async (name,start,count,total,signal) =>
+    exact(await open(name,start,count,total,signal),count,signal);
+  return Object.assign(read,{open});
 }
 
 /** Verify a bounded JSON index from an application-selected trusted digest. */
@@ -338,6 +342,7 @@ function validateIndex(header, index) {
         const {resolution:r, width:w, height:h} = level.texture;
         check(integer(r,4,32) && integer(w,1,4096) && integer(h,1,4096) &&
           !(w%(r+2)) && !(h%(r+2)) && w*h >= count*(r+2)**2, 'Invalid photo dimensions');
+        if(level.texture.codec!==undefined)validateBands(level.texture);
         add(level.texture, 4*w*h+65536, true);
       }
     }
@@ -349,7 +354,8 @@ function validateIndex(header, index) {
     for (const record of records) {
       // Adjacent levels may deliberately share one photo.
       if (images && previous && previous.offset === record.offset) {
-        check(['bytes','sha256','width','height','resolution'].every(k => previous[k] === record[k]),
+        check(['bytes','sha256','width','height','resolution','codec','prefixBytes','prefixSha256']
+          .every(k => previous[k] === record[k]),
           'Conflicting photo aliases');
         continue;
       }
@@ -418,6 +424,52 @@ export function openDetail(header, source, transfer, index, read) {
       yield {level:i+1, page:tile.page, ...patch};
     }
   }
+  // Adjacent complete gzip members share a single HTTP request. Publication
+  // is backpressured by the caller. The second level only depends on the
+  // previous lossless indexed state, never on its expanded output buffers.
+  async function streamTile(id, {level=2, signal, morph=false, gpu=false, gpuCompact=false,
+    onLevel, onPhoto, open=read.open}={}) {
+    check(typeof open==='function'&&integer(level,1,2)&&typeof onLevel==='function',
+      'Expected a streaming transport, a level and a geometry callback');
+    const tile=tileFor(id), parts=tile.levels.slice(0,level);
+    const chunks=[], cache=new ParentTopologyCache(8*MiB);
+    async function receive(records, callbacks) {
+      const head=records[0], tail=records.at(-1);
+      const file=index.bundles[head.bundle], start=head.offset, end=tail.offset+tail.bytes;
+      signal?.throwIfAborted();
+      const pending=Promise.resolve(open(file.url,start,end-start,file.bytes,signal)).then(body=>{
+        if(signal?.aborted){cancel(body,signal.reason);signal.throwIfAborted();}
+        return body;
+      });
+      const body=await waitFor(pending,signal);
+      return readDetailRange(body,{start,end,requests:records.map(segment=>({segment}))},
+        {signal,...callbacks});
+    }
+    const geometry=async ({bytes})=>{
+      chunks.push(new Uint8Array(bytes));
+      const patch=await decodePatch(header,source,tile,chunks,{cache,keepParent:chunks.length<parts.length,
+        signal,morph,gpu,gpuCompact});
+      signal?.throwIfAborted();
+      await onLevel({level:chunks.length,page:tile.page,...patch});
+    };
+    const [a,b]=parts;
+    if(b&&a.bundle===b.bundle&&a.offset+a.bytes===b.offset){
+      await receive(parts,{onSegment:geometry});
+    }else for(const entry of parts)await receive([entry],{onSegment:geometry});
+    if(onPhoto){
+      for(let i=parts.length-1;i>=0;i--){
+        const layout=parts[i].texture;
+        if(!layout)continue;
+        const emit=({bytes},prefix)=>{
+          signal?.throwIfAborted();
+          if(!layout.codec)checkWebP(new Uint8Array(bytes),layout.width,layout.height);
+          return onPhoto({bytes,layout,level:i+1,prefix});
+        };
+        await receive([layout],{onPrefix:item=>emit(item,true),onSegment:item=>emit(item,false)});
+        break;
+      }
+    }
+  }
   async function photo(id, level, signal) {
     signal?.throwIfAborted();
     const tile = tileFor(id);
@@ -427,6 +479,11 @@ export function openDetail(header, source, transfer, index, read) {
       if (!image) continue;
       const {resolution:r, width:w, height:h} = image;
       const bytes = await range(image,4*w*h+65536,signal);
+      if(image.codec!==undefined){
+        await authenticate(bytes.subarray(0,image.prefixBytes),{bytes:image.prefixBytes,sha256:image.prefixSha256});
+        signal?.throwIfAborted();
+        return {...image,bytes,level:i+1,layout:{...image}};
+      }
       checkWebP(bytes, w, h);
       return {bytes, width:w, height:h, resolution:r, level:i+1};
     }
@@ -447,5 +504,5 @@ export function openDetail(header, source, transfer, index, read) {
       return editBatches(doc,id,fetchRange,options);
     }};
   }
-  return {refinements, photo, openEdits};
+  return {refinements, streamTile, photo, openEdits};
 }

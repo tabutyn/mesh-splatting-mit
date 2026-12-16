@@ -15,6 +15,7 @@ dependencies = ["numpy>=1.24", "scipy>=1.10", "Pillow>=10"]
 [project.optional-dependencies]
 test = ["pytest>=8", "scikit-image>=0.22"]
 multiview = ["scikit-image>=0.22"]
+stream = ["Pillow>=11.3"]
 cpu = ["numba>=0.61"]
 cuda = [
     "cupy-cuda12x>=14,<15",
@@ -31,6 +32,8 @@ meshsplat = ["*.cu"]
 [project.scripts]
 meshsplat = "meshsplat.cli:main"
 meshsplat-depth = "meshsplat.multiview:main"
+meshsplat-drive = "meshsplat.drive:main"
+meshsplat-detail-stream = "meshsplat.detail_stream:main"
 meshsplat-fuse = "meshsplat.fusion:main"
 meshsplat-support = "meshsplat.support:main"
 meshsplat-bake = "meshsplat.bake:main"

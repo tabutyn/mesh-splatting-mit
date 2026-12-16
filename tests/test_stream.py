@@ -10,6 +10,7 @@ import pytest
 
 from meshsplat.bake_export import Surface
 from meshsplat.core import Mesh
+from meshsplat.detail_stream import BANDS, _encode_photo, decode_photo, pack_detail
 from meshsplat.lod import Reader, encode
 from meshsplat.stream import HttpsRanges, StreamReader
 from meshsplat.webmesh import pack
@@ -45,6 +46,47 @@ def asset(tmp_path):
     index = tmp_path/"manifest.json"
     index.write_text(json.dumps(meta))
     return base, index, body
+
+
+def test_repack_preserves_geometry_and_shared_webp(asset, tmp_path):
+    base, index, body = asset
+    for name, data in body.items():
+        (index.parent / name).write_bytes(data)
+    dest = tmp_path / "progressive"
+    stats = pack_detail(base, index, dest)
+    assert stats["photos"] == 1 and stats["progressive"] == 0
+    assert stats["before"] == stats["after"] == len(body["color-1.bin"])
+    source = Reader(base, index)
+    packed = Reader(base, dest / "manifest.json")
+    a, b = packed.tiles[0]["levels"]
+    assert a["bundle"] == b["bundle"] and a["offset"] + a["bytes"] == b["offset"]
+    assert a["texture"] == b["texture"]
+    for level in (1, 2):
+        np.testing.assert_array_equal(source.decode(0, level).vertices, packed.decode(0, level).vertices)
+    with pytest.raises(FileExistsError):
+        pack_detail(base, index, dest)
+
+
+def test_progressive_chart_gutters_and_prefix_digest():
+    Image.init()
+    if "AVIF" not in Image.SAVE:
+        pytest.skip("Requires an AVIF encoder")
+    image = np.random.default_rng(42).integers(0, 256, (230, 240), dtype=np.uint8)
+    buf = BytesIO()
+    Image.fromarray(image).convert("RGB").save(buf, "WEBP", lossless=True)
+    original = buf.getvalue()
+    spec = dict(width=240, height=230, resolution=8, bytes=len(original), sha256=sha256(original).hexdigest())
+    data, fields, score = _encode_photo(original, spec, 552, 20)
+    assert score >= 20 and len(data) < len(original) and fields["codec"] == BANDS
+    spec.update(fields, bytes=len(data), sha256=sha256(data).hexdigest())
+    result = np.asarray(decode_photo(data, spec)).reshape(23, 10, 24, 10, 3)
+    for a, b in [(0, 1), (-1, -2)]:
+        np.testing.assert_array_equal(result[:, a], result[:, b])
+        np.testing.assert_array_equal(result[:, :, :, a], result[:, :, :, b])
+    with pytest.raises(ValueError, match="prefix"):
+        decode_photo(data, dict(spec, prefixSha256="0"*64))
+    with pytest.raises(ValueError, match="Corrupt"):
+        decode_photo(data[:-1], spec)
 
 
 def test_progress_is_lazy_and_corrupt_child_can_be_retried(asset):

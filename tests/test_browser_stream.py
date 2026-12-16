@@ -19,6 +19,12 @@ from meshsplat.lod_patch import Split, base_patch
 from meshsplat.webmesh import pack
 
 
+def test_progressive_detail_transfers():
+    if not shutil.which("node"):
+        pytest.skip("Node is unavailable")
+    subprocess.run(["node", Path(__file__).with_name("detail-stream.mjs")], check=True, timeout=20)
+
+
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 

@@ -14,7 +14,7 @@ validation or the original photo matching into the vertex shader.
 
 ## Choose a path before decoding
 
-Serve `stream.mjs`, `multiview-refinement-codec.mjs` and
+Serve `stream.mjs`, `detail-stream.mjs`, `multiview-refinement-codec.mjs` and
 `multiview-gpu-data.mjs` together in the worker. The render thread needs
 `multiview-gpu.mjs`, `multiview-gpu-data.mjs` and, for animation,
 `multiview-transition.mjs`. Supply your own Three.js instance. The
