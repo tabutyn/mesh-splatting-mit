@@ -37,6 +37,27 @@ The demo generates analytic sphere images with a separate ray tracer. It
 fits eight views, evaluates the ninth, and writes a side-by-side comparison,
 metrics, a model, and a textured mesh. No dataset download is needed.
 
+## Stream a fitted model
+
+The [progressive format](docs/progressive.md) sends the exact mesh and
+quantized directional shading first. Later packets refine the surface color.
+The following example ranks packets by their contribution to the eight
+training images and reserves the ninth camera for evaluation.
+
+```sh
+meshsplat demo --steps 0 --out runs/fixed
+meshsplat pack runs/fixed/model.npz --scene runs/fixed/scene --holdout 9 --out runs/fixed/model.msp
+meshsplat render runs/fixed/model.msp runs/fixed/scene --image orbit-09.png --max-bytes 40000 --out runs/early.png
+meshsplat render runs/fixed/model.msp runs/fixed/scene --image orbit-09.png --out runs/full.png
+```
+
+On the 192×144 demo, the complete stream used about 21% of the compressed
+NPZ bytes. Across nine training splits, the first quarter of the detail
+bytes improved mean held-out PSNR by 2.16 dB over sending the same packets
+in face order. [Reproduce the comparison](docs/progressive.md#benchmark).
+Keep the original NPZ for further fitting. The Python reader and OBJ exporter
+accept MSP1. Browser geometry and texture streams use their existing formats.
+
 ## Reconstruct from multiview photos
 
 The following example reconstructs a new mesh from the demo images. It uses
@@ -157,6 +178,9 @@ directly from the calibrated photographs.
 Use an undistorted [COLMAP model](https://colmap.github.io/format.html)
 with `PINHOLE` or `SIMPLE_PINHOLE` cameras. Binary and text formats are
 supported. Keep the original image names, subdirectories and dimensions.
+For `SIMPLE_RADIAL` or `RADIAL` input, pass `--rectify` to `inspect`, `fit`,
+`pack --scene` and `render`. The result uses pinhole coordinates.
+[Other pipelines still expect undistorted input](docs/method.md#radial-cameras).
 
 ```text
 data/scene/

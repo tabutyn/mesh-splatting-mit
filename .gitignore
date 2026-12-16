@@ -16,6 +16,7 @@ data/
 *.npz
 *.sog
 *.mvm
+*.msp
 *.npy
 geometry-*.bin
 photo-*.bin

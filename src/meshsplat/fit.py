@@ -1,7 +1,7 @@
 """Alternating geometry refinement and regularized linear appearance fitting."""
 
 import numpy as np
-from scipy.sparse import vstack
+from scipy.sparse import csr_matrix, vstack
 
 from .core import Mesh, Model
 from .raster import splat_loss
@@ -40,6 +40,24 @@ def _solve(a, target, prior, penalty, iterations=64):
     return x
 
 
+def _observed_columns(a):
+    """Compact a newly assembled CSR matrix after masking and sampling.
+
+    Columns with no nonzero observation have a zero optimal correction to
+    their prior under the diagonal regularizer. Keep the original column order.
+    """
+    a.eliminate_zeros()
+    used = np.zeros(a.shape[1], dtype=bool)
+    used[a.indices] = True
+    columns = np.flatnonzero(used)
+    if len(columns) == a.shape[1]:
+        return a, columns
+    rank = np.cumsum(used, dtype=a.indices.dtype)
+    indices = rank[a.indices] - 1
+    compact = csr_matrix((a.data, indices, a.indptr), shape=(a.shape[0], len(columns)))
+    return compact, columns
+
+
 def _appearance(mesh, views, background, terms, resolution, max_samples):
     matrices, targets, faces = [], [], []
     rng = np.random.default_rng(0)
@@ -58,16 +76,21 @@ def _appearance(mesh, views, background, terms, resolution, max_samples):
     if not any(len(f) for f in faces):
         raise ValueError("No mesh hits in training images. Check poses, scale and mesh alignment")
     a = vstack(matrices, format="csr")
+    del matrices
+    a, columns = _observed_columns(a)
     target = np.concatenate(targets)
     n = len(mesh.vertices) * terms
-    prior = np.zeros((a.shape[1], 3))
-    prior[:n:terms] = 0.5
-    penalty = np.full((a.shape[1], 1), 0.15)
-    penalty[:n] = 2.0
-    penalty[:n:terms] = 0.02
-    x = _solve(a, target, prior, penalty)
-    error = np.square(a @ x - target).sum(axis=1)
+    constant = (columns < n) & (columns % terms == 0)
+    prior = np.zeros((len(columns), 3))
+    prior[constant] = 0.5
+    penalty = np.where(constant, 0.02, np.where(columns < n, 2.0, 0.15))
+    active = _solve(a, target, prior, penalty[:, None])
+    error = np.square(a @ active - target).sum(axis=1)
     scores = np.bincount(np.concatenate(faces), weights=error, minlength=len(mesh.faces))
+    # Expand once for compatibility with rendering, export and checkpoints.
+    x = np.zeros((n + len(mesh.faces) * resolution**2, 3))
+    x[:n:terms] = 0.5
+    x[columns] = active
     model = Model(mesh, x[:n].reshape(-1, terms, 3),
                   x[n:].reshape(len(mesh.faces), resolution, resolution, 3), background)
     return model, scores

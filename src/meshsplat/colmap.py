@@ -1,4 +1,4 @@
-"""Read undistorted COLMAP models without requiring a COLMAP installation."""
+"""Read pinhole COLMAP models and optionally rectify radial input views."""
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +17,7 @@ class Frame:
     name: str
     camera: Camera
     points: list[int]
+    radial: tuple[float, float] = (0., 0.)
 
 
 def _camera(params, pose):
@@ -26,23 +27,32 @@ def _camera(params, pose):
                   Rotation.from_quat([qx, qy, qz, qw]).as_matrix(), t)
 
 
-def _make_intrinsics(model, width, height, p):
-    if model in (0, "SIMPLE_PINHOLE"):
+def _make_intrinsics(model, width, height, p, rectify):
+    radial = (0., 0.)
+    if rectify and model in (2, 3, "SIMPLE_RADIAL", "RADIAL"):
+        simple = model in (2, "SIMPLE_RADIAL")
+        if len(p) != (4 if simple else 5) or not np.isfinite(p).all():
+            raise ValueError("Invalid radial camera parameters")
+        radial = (p[3], 0. if simple else p[4])
+        p = [p[0], *p[:3]]
+    elif model in (0, "SIMPLE_PINHOLE"):
+        if len(p) != 3:
+            raise ValueError("Invalid simple pinhole camera parameters")
         p = [p[0], *p]
     elif model not in (1, "PINHOLE"):
         raise ValueError(f"Unsupported camera {model}. Undistort the images with COLMAP first")
     if len(p) != 4:
         raise ValueError("Invalid pinhole camera parameters")
-    return width, height, *p
+    return (width, height, *p), radial
 
 
-def _text(root, with_points):
+def _text(root, with_points, rectify):
     cameras, frames, points = {}, [], {}
     with (root / "cameras.txt").open(encoding="utf-8") as stream:
         for line in stream:
             if line.strip() and not line.startswith("#"):
                 i, model, w, h, *p = line.split()
-                cameras[int(i)] = _make_intrinsics(model, int(w), int(h), list(map(float, p)))
+                cameras[int(i)] = _make_intrinsics(model, int(w), int(h), list(map(float, p)), rectify)
     with (root / "images.txt").open(encoding="utf-8") as stream:
         for line in stream:
             if not line.strip() or line.startswith("#"):
@@ -51,13 +61,14 @@ def _text(root, with_points):
             if len(fields) != 10:
                 raise ValueError("Invalid COLMAP image record")
             pose = list(map(float, fields[1:8]))
-            camera = _camera(cameras[int(fields[8])], pose)
+            intrinsics, radial = cameras[int(fields[8])]
+            camera = _camera(intrinsics, pose)
             # The second line is required even when there are zero observations.
             row = next(stream, "")
             if with_points and len(row.split()) % 3:
                 raise ValueError("Expected COLMAP (x, y, point_id) triples")
             ids = [int(k) for k in row.split()[2::3] if k != "-1"] if with_points else []
-            frames.append(Frame(fields[9], camera, ids))
+            frames.append(Frame(fields[9], camera, ids, radial))
     if with_points and (root / "points3D.txt").is_file():
         with (root / "points3D.txt").open(encoding="utf-8") as stream:
             for line in stream:
@@ -75,13 +86,13 @@ def _unpack(stream, fmt):
     return record.unpack(data)
 
 
-def _binary(root, with_points):
+def _binary(root, with_points, rectify):
     cameras, frames, points = {}, [], {}
     with (root / "cameras.bin").open("rb") as stream:
         for _ in range(_unpack(stream, "Q")[0]):
             i, model, w, h = _unpack(stream, "iiQQ")
-            p = _unpack(stream, "3d" if model == 0 else "4d")
-            cameras[i] = _make_intrinsics(model, w, h, p)
+            p = _unpack(stream, {0: "3d", 3: "5d"}.get(model, "4d"))
+            cameras[i] = _make_intrinsics(model, w, h, p, rectify)
     with (root / "images.bin").open("rb") as stream:
         for _ in range(_unpack(stream, "Q")[0]):
             _, *pose, camera_id = _unpack(stream, "i7di")
@@ -99,7 +110,8 @@ def _binary(root, with_points):
                 ids = obs["f1"][obs["f1"] >= 0].tolist()
             else:
                 stream.seek(24 * count, 1)
-            frames.append(Frame(name.decode(), _camera(cameras[camera_id], pose), ids))
+            intrinsics, radial = cameras[camera_id]
+            frames.append(Frame(name.decode(), _camera(intrinsics, pose), ids, radial))
     if with_points and (root / "points3D.bin").is_file():
         with (root / "points3D.bin").open("rb") as stream:
             for _ in range(_unpack(stream, "Q")[0]):
@@ -109,11 +121,11 @@ def _binary(root, with_points):
     return frames, points
 
 
-def read_scene(root: Path, *, with_points=True):
+def read_scene(root: Path, *, with_points=True, rectify=False):
     for folder in (root / "sparse" / "0", root / "sparse", root):
         for suffix, reader in (("bin", _binary), ("txt", _text)):
             if (folder / f"cameras.{suffix}").is_file():
-                frames, points = reader(folder, with_points)
+                frames, points = reader(folder, with_points, rectify)
                 if not frames or len(set(f.name for f in frames)) != len(frames):
                     raise ValueError("Expected unique COLMAP image names")
                 return sorted(frames, key=lambda f: f.name), points
@@ -125,6 +137,35 @@ def asset_path(root, name):
     if not path.is_relative_to(root.resolve()):
         raise ValueError(f"Image path outside dataset directory: {name}")
     return path
+
+
+def _rectify(camera, radial, image, mask):
+    """Sample the distorted input at the forward projection of each pinhole ray."""
+    from scipy.ndimage import map_coordinates
+
+    k1, k2 = radial
+    result = np.empty_like(image)
+    valid = np.empty(image.shape[:2], dtype=bool)
+    x = np.arange(camera.width) + 0.5 - camera.cx
+    for start in range(0, camera.height, 128):
+        rows = slice(start, min(start + 128, camera.height))
+        y = np.arange(rows.start, rows.stop)[:, None] + 0.5 - camera.cy
+        r2 = (x / camera.fx)**2 + (y / camera.fy)**2
+        scale = 1 + r2 * (k1 + k2 * r2)
+        # Only keep the increasing branch of the radial projection, even if
+        # the derivative becomes positive again beyond a folded interval.
+        t = np.minimum(r2, max(0., -0.3 * k1 / k2)) if k2 > 0 else r2
+        sx = camera.cx - 0.5 + x * scale
+        sy = camera.cy - 0.5 + y * scale
+        inside = ((1 + t * (3*k1 + 5*k2*t) > 0) & (sx >= 0) & (sx <= camera.width - 1)
+                  & (sy >= 0) & (sy <= camera.height - 1))
+        if mask is not None:
+            inside &= map_coordinates(mask, (sy, sx), order=0, mode="constant")
+        valid[rows] = inside
+        for channel in range(3):
+            result[rows, :, channel] = map_coordinates(
+                image[:, :, channel], (sy, sx), order=1, mode="constant")
+    return result, valid
 
 
 def read_view(root, frame, max_side, use_masks=True):
@@ -145,6 +186,8 @@ def read_view(root, frame, max_side, use_masks=True):
             if source.size != original:
                 raise ValueError(f"Mask and image dimensions differ for {frame.name}")
             mask = np.asarray(source.convert("L").resize(size, Image.Resampling.NEAREST)) > 0
+    if any(frame.radial):
+        image, mask = _rectify(camera, frame.radial, image, mask)
     return View(frame.name, camera, image, mask)
 
 

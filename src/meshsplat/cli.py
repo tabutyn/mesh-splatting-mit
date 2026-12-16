@@ -1,6 +1,7 @@
 """Command line entry points for small multiview experiments."""
 
 import argparse
+from dataclasses import asdict
 import json
 from pathlib import Path
 from time import perf_counter
@@ -12,6 +13,7 @@ from .colmap import asset_path, read_scene, read_view, seed_mesh
 from .core import Mesh, Model
 from .demo import BACKGROUND, make_scene
 from .fit import fit
+from .progressive import DEFAULT_BITS, DEFAULT_STEP, pack as pack_model
 from .raster import rasterize
 from .render import render
 
@@ -26,7 +28,7 @@ def _select(args, frames):
 
 
 def _inspect(args):
-    frames, points = read_scene(args.scene)
+    frames, points = read_scene(args.scene, rectify=args.rectify)
     selected = _select(args, frames)
     images = args.scene / "images"
     masks = args.scene / "masks"
@@ -69,8 +71,7 @@ def _write(out, model, views, test, backend, seconds):
     return metrics
 
 
-def _fit(args):
-    frames, points = read_scene(args.scene, with_points=args.mesh is None)
+def _split_frames(args, frames):
     selected = _select(args, frames)
     test = selected[args.holdout - 1::args.holdout] if args.holdout else []
     skip = {f.name for f in test}
@@ -79,6 +80,12 @@ def _fit(args):
         raise ValueError("Holdout split leaves no training views")
     if args.holdout and not test:
         raise ValueError("Holdout interval exceeds the number of selected views")
+    return train, test
+
+
+def _fit(args):
+    frames, points = read_scene(args.scene, with_points=args.mesh is None, rectify=args.rectify)
+    train, test = _split_frames(args, frames)
 
     def load(items):
         return [read_view(args.scene, f, args.max_side, not args.no_masks) for f in items]
@@ -121,12 +128,31 @@ def _demo(args):
     save_image(args.out / "comparison.png", summary)
 
 
+def _pack(args):
+    if args.model.suffix.lower() != ".npz" or args.out.suffix.lower() != ".msp":
+        raise ValueError("Pack a fitted .npz checkpoint into a separate .msp file")
+    if args.out.exists() and args.model.samefile(args.out):
+        raise ValueError("Output would overwrite the input model")
+    train, views = [], None
+    if args.scene:
+        frames, _ = read_scene(args.scene, with_points=False, rectify=args.rectify)
+        train, _ = _split_frames(args, frames)
+        views = (read_view(args.scene, frame, args.max_side, not args.no_masks) for frame in train)
+    elif args.holdout or args.prefix or args.limit or args.no_masks or args.rectify:
+        raise ValueError("View selection requires --scene")
+    layout = pack_model(Model.load(args.model), args.out, step=args.step, block=args.block,
+                        views=views, bits=args.bits)
+    print(json.dumps(dict(input_bytes=args.model.stat().st_size, step=args.step,
+                          bits=args.bits, block=args.block,
+                          training_views=len(train), **asdict(layout)), indent=2))
+
+
 def _render(args):
-    frames, _ = read_scene(args.scene, with_points=False)
+    frames, _ = read_scene(args.scene, with_points=False, rectify=args.rectify)
     frame = next((f for f in frames if f.name == args.image), None)
     if frame is None:
         raise ValueError(f"No camera named {args.image}")
-    model = Model.load(args.model)
+    model = Model.load(args.model, max_bytes=args.max_bytes)
     save_image(args.out, render(model, frame.camera.resized(args.max_side), backend=args.backend))
 
 
@@ -158,25 +184,39 @@ def main(argv=None):
     demo.add_argument("--steps", type=_nonnegative, default=12)
     demo.set_defaults(run=_demo)
 
-    source = argparse.ArgumentParser(add_help=False)
+    selection = argparse.ArgumentParser(add_help=False)
+    selection.add_argument("--prefix", default="", help="match the start of the COLMAP image name")
+    selection.add_argument("--limit", type=_positive, help="first N matching views, sorted by name")
+    rectify_help = "accept SIMPLE_RADIAL and RADIAL input and work in rectified pinhole coordinates"
+    selection.add_argument("--rectify", action="store_true", help=rectify_help)
+    source = argparse.ArgumentParser(add_help=False, parents=[selection])
     source.add_argument("scene", type=Path, help="directory containing images/ and sparse/0/")
-    source.add_argument("--prefix", default="", help="match the start of the COLMAP image name")
-    source.add_argument("--limit", type=_positive, help="first N matching views, sorted by name")
     inspect = commands.add_parser("inspect", parents=[source], help="check files and calibration")
     inspect.set_defaults(run=_inspect)
     train = commands.add_parser("fit", parents=[source], help="fit a calibrated scene")
     train.add_argument("--out", type=Path, required=True)
     train.add_argument("--mesh", type=Path, help="triangulated OBJ or NPZ in COLMAP coordinates")
-    train.add_argument("--max-side", type=_positive, default=256)
     train.add_argument("--max-samples", type=_positive, default=500_000)
     train.add_argument("--steps", type=_nonnegative, default=24, help="geometry updates, 0 freezes positions")
     train.add_argument("--face-budget", type=_positive, help="upper bound for optional edge subdivision")
     train.add_argument("--texture", type=_nonnegative, default=6, help="per-face grid size, 0 disables")
     train.add_argument("--diffuse", action="store_true", help="disable view-dependent color")
     train.add_argument("--background", nargs=3, type=float, default=(0, 0, 0), metavar=("R", "G", "B"))
-    train.add_argument("--holdout", type=_nonnegative, default=0, help="reserve every Nth image")
-    train.add_argument("--no-masks", action="store_true", help="ignore the masks/ directory")
     train.set_defaults(run=_fit)
+
+    pack = commands.add_parser("pack", parents=[selection], help="encode a progressive fitted model")
+    pack.add_argument("model", type=Path, help="fitted .npz checkpoint")
+    pack.add_argument("--out", type=Path, required=True, help="output .msp path")
+    pack.add_argument("--step", type=float, default=DEFAULT_STEP, help="RGB quantization step (1/2048)")
+    pack.add_argument("--bits", type=_positive, default=DEFAULT_BITS,
+                      help="precision bits deferred to refinement (1 to 8, default 6)")
+    pack.add_argument("--block", type=_positive, default=16, help="faces per packet (16)")
+    pack.add_argument("--scene", type=Path, help="rank packets using calibrated training images")
+    pack.set_defaults(run=_pack)
+    for command in (train, pack):
+        command.add_argument("--max-side", type=_positive, default=256)
+        command.add_argument("--holdout", type=_nonnegative, default=0, help="reserve every Nth image")
+        command.add_argument("--no-masks", action="store_true", help="ignore the masks/ directory")
 
     survey = commands.add_parser("survey", help="stream all cameras into a CUDA directional mesh fit")
     survey.add_argument("scene", type=Path)
@@ -190,6 +230,7 @@ def main(argv=None):
     image.add_argument("model", type=Path)
     image.add_argument("scene", type=Path)
     image.add_argument("--image", required=True, help="exact COLMAP image name")
+    image.add_argument("--rectify", action="store_true", help=rectify_help)
     image.add_argument("--max-side", type=_positive)
     image.add_argument("--out", type=Path, required=True)
     image.set_defaults(run=_render)
@@ -200,7 +241,10 @@ def main(argv=None):
     bake.add_argument("model", type=Path)
     bake.add_argument("--out", type=Path, required=True)
     bake.add_argument("--resolution", type=_positive)
-    bake.set_defaults(run=lambda args: export_obj(Model.load(args.model), args.out, args.resolution))
+    for command in (image, bake):
+        command.add_argument("--max-bytes", type=_positive, help="absolute .msp download budget")
+    bake.set_defaults(run=lambda a: export_obj(Model.load(a.model, max_bytes=a.max_bytes),
+                                              a.out, a.resolution))
 
     args = parser.parse_args(argv)
     try:

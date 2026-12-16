@@ -19,6 +19,7 @@ indices. The following work provides context for the design tradeoffs.
 
 | Research | Design question | Implementation here |
 | --- | --- | --- |
+| Peng, Kim and Kuo, [Technologies for 3D mesh compression](https://mcl.usc.edu/wp-content/uploads/2014/01/200503-Technologies-for-3D-triangular-mesh-compression-a-survey.pdf), 2005 | Which streams must arrive together for the first usable reconstruction? | [MSP1](progressive.md) separates position, connectivity and appearance coding. Connectivity and positions are complete in the base. Only appearance is progressive here. |
 | Kuth et al., [Towards Practical Meshlet Compression](https://arxiv.org/abs/2404.06359) | How much work belongs in the real-time decoder? | Store independent byte ranges. Generate child connectivity from the parent topology on demand. No mesh shaders or optimized triangle strips are required. |
 | Zhang et al., [DJM](https://arxiv.org/abs/2606.22880), June 2026 | How does displacement interact with triangle distortion? | Preserve the input base and reject local winding reversals after rounding. This check cannot guarantee global injectivity or prevent all self-intersections. |
 | Kim et al., [Transformer-Based Joint Entropy Modeling for Progressive Lossless Triangle-Mesh Compression](https://arxiv.org/abs/2612.09555), December 2026 | What is the cost of progressive access compared with compressing once? | Benchmark independently compressed levels against a complete pre-expanded stream. Select among dense and sparse encodings by their actual compressed size. Quantization is lossy and there is no learned decoder. |
@@ -44,6 +45,23 @@ incidence but cannot guarantee a watertight or intersection-free surface.
 When tracks have been stripped, a 3×3 pixel depth buffer picks one point per
 cell in each selected training view. This fallback relies on the scene being
 locally well sampled. A supplied OBJ bypasses both initializers.
+
+### Radial cameras
+
+The optional `--rectify` path in `inspect`, `fit`, `pack` and `render` reads
+the [COLMAP radial camera parameters](https://github.com/colmap/colmap/blob/main/src/colmap/sensor/models/radial.h)
+from binary or text models. For each output pinhole pixel center, take the
+normalized ray (x, y) and set t = x² + y². Sample the source at the projection
+of (x, y) scaled by 1 + k₁t + k₂t², with k₂ = 0 for `SIMPLE_RADIAL`.
+The RGB image is resized before bilinear resampling. Masks use nearest
+neighbors. Rays outside the input or past a radial fold are excluded even
+when `--no-masks` is set. The derivative 1 + 3k₁t + 5k₂t² must remain positive
+from the principal point to the ray.
+
+The rectified camera keeps the scaled focal length and principal point.
+No raw files change. Renders use this pinhole grid, so compare them with
+rectified references. The stereo, fusion, survey and baking commands still
+require undistorted inputs. Other distortion models need external rectification.
 
 ## Geometry gradients
 
@@ -83,6 +101,13 @@ for constant color, 2.0 for direction and 0.15 for texture. Each solve
 uses up to 64 Jacobi-preconditioned CG steps, applying the normal operator
 through sparse products. Sampling is deterministic. Images use normalized
 encoded RGB values without linearization or exposure correction.
+
+After masking and sampling, the CPU fitter removes empty columns of A
+from the iterative solve. Their only remaining cost is the positive
+diagonal prior, so their exact minimizer is X₀. A single expansion restores
+the full arrays for export and [progressive coding](progressive.md).
+This also removes unused texels and coefficients on invisible geometry
+from the CG vectors. The CUDA solver is unchanged.
 
 The baked atlas assigns one padded tile per triangle. UVs address texel
 centers and flip the vertical axis for OBJ. The diffuse bake discards

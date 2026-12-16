@@ -104,7 +104,13 @@ class Model:
                             background=self.background)
 
     @classmethod
-    def load(cls, path: Path):
+    def load(cls, path: Path, *, max_bytes=None):
+        """Load an NPZ checkpoint or an optional byte prefix of an MSP1 model."""
+        if not hasattr(path, "read") and Path(path).suffix.lower() == ".msp":
+            from .progressive import load
+            return load(path, max_bytes=max_bytes)
+        if max_bytes is not None:
+            raise ValueError("Byte budgets require a progressive .msp model")
         with np.load(path, allow_pickle=False) as data:
             return cls(Mesh(data["vertices"], data["faces"]), data["coefficients"],
                        data["residual"], data["background"])

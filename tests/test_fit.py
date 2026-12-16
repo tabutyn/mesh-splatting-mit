@@ -67,3 +67,38 @@ def test_position_updates_improve_misaligned_triangle():
 
     assert mse(24) < 0.6 * mse(0)
     np.testing.assert_allclose(shifted.vertices, mesh.vertices + [0.08, 0.05, 0])
+
+
+@pytest.mark.parametrize("terms", [1, 4])
+def test_compact_fit_matches_full_system_on_masked_and_unseen_faces(terms):
+    from meshsplat.fit import _appearance, _observed_columns
+    from meshsplat.render import observations
+
+    cam = Camera(16, 16, 8, 8, 8, 8, np.eye(3), [0, 0, 1])
+    mesh = Mesh([[-1, -1, 0], [1, -1, 0], [1, 1, 0], [-1, 1, 0], [3, 3, 0]],
+                [[0, 1, 2], [0, 2, 3], [1, 4, 2]])
+    image = np.random.default_rng(45).random((16, 16, 3))
+    y, x = np.indices((16, 16))
+    mask = x > y
+    view = View("masked", cam, image, mask)
+    model, scores = _appearance(mesh, [view], np.zeros(3), terms, 6, 1000)
+    pixels, face, a = observations(mesh, cam, terms, 6)
+    valid = mask.ravel()[pixels]
+    a = a[valid]
+    target = image.reshape(-1, 3)[pixels[valid]]
+    n = len(mesh.vertices) * terms
+    prior = np.zeros((a.shape[1], 3))
+    prior[:n:terms] = 0.5
+    penalty = np.full((a.shape[1], 1), 0.15)
+    penalty[:n] = 2
+    penalty[:n:terms] = 0.02
+    full = _solve(a, target, prior, penalty)
+    actual = np.concatenate((model.coefficients.reshape(-1, 3), model.residual.reshape(-1, 3)))
+    np.testing.assert_allclose(actual, full, atol=1e-10)
+    np.testing.assert_array_equal(model.residual[1:], 0)
+    np.testing.assert_array_equal(model.coefficients[3:, 0], 0.5)
+    loss = np.square(a @ full - target).sum(axis=1)
+    np.testing.assert_allclose(scores, np.bincount(face[valid], loss, minlength=3))
+    compact, active = _observed_columns(a)
+    assert len(active) < a.shape[1] / 2
+    np.testing.assert_allclose(compact @ full[active], a @ full)
