@@ -1,4 +1,5 @@
 import {nextParent,packGpuPatch} from './multiview-gpu-data.mjs';
+import {decodeEdgeRange} from './edge-range.mjs';
 
 // MVD1 contains only the new displacements for each level. Its vertex IDs
 // come from MVM1's original indexed topology, before expansion for rendering.
@@ -95,7 +96,7 @@ export function parsePatch(bytes,tile,level,pageTriangles){
       residuals[ordinals[i]]=code;
     }
   }else{
-    check(record.coding===undefined||record.coding==='dense','invalid residual coding');
+    check(record.coding===undefined||record.coding==='dense'||record.coding==='range','invalid residual coding');
     check(bytes.length===start+residualCount,'incorrect payload length');
     residuals=new Int8Array(bytes.buffer,bytes.byteOffset+start,residualCount);
     let moved=0;
@@ -405,7 +406,8 @@ export async function decodePatch(header,source,tile,chunks,{cache,keepParent=fa
   for(let index=parent?1:0;index<chunks.length;index++){
     const compressed=chunks[index];
     const level=tile.levels[index];
-    const data=await inflate(compressed,level.rawBytes,signal);
+    const data=level.coding==='range'?decodeEdgeRange(compressed,level.rawBytes):
+      await inflate(compressed,level.rawBytes,signal);
     signal?.throwIfAborted();
     onInflate?.(index+1,data.length);
     const {faces,residuals}=parsePatch(data,tile,index+1,page.triangles);

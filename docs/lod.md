@@ -1,4 +1,4 @@
-# Progressive geometry for MVM1 and MVM2
+# Progressive geometry for MVM1, MVM2 and MVM3
 
 MVD1 adds local geometry to an existing [base mesh](baking.md#compact-browser-delivery).
 The viewer can keep the distant mesh and request two successive refinement
@@ -7,7 +7,7 @@ base texture page. Neighboring patches can use different levels.
 
 ## Build and verify
 
-Start with a full-resolution MVM1 or MVM2 base, the calibrated pinhole scene and
+Start with a full-resolution MVM1, MVM2 or [MVM3](hierarchy.md) base, the calibrated pinhole scene and
 its multiview depth maps. Supply the same scale and offset used to move the
 source mesh from the camera solution to the exported coordinates. All
 distances below use meters.
@@ -18,6 +18,12 @@ python -m meshsplat.lod encode scene.mvm data/scene runs/depths \
     --scale 1 --offset 0 0 0
 python -m meshsplat.lod verify scene.mvm runs/detail/manifest.json
 ```
+
+Add `--edge-range` to compare MVR1 against the default gzip representation
+for each range. The range coder predicts activity from recent nonzero
+edges. A nonzero edge also carries sign and significant magnitude bits.
+Decoding restores exactly the same edge codes and parent patch IDs.
+Use the current Python and browser readers for this option.
 
 Use a fresh output directory. Omit `--backend cuda` to evaluate the image
 matches on CPU. `--camera-mib` sets the GPU camera cache budget, with a

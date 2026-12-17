@@ -53,7 +53,12 @@ def candidate_tiles(reader, *, minimum_green=.75, minimum_observations=0):
         data = reader._range(info)
         if len(data) != info["bytes"] or sha256(data).hexdigest() != info.get("sha256"):
             raise ValueError("Invalid photo checksum")
-        with Image.open(BytesIO(data), formats=["WEBP"]) as image:
+        if "codec" in info:
+            from .detail_stream import decode_photo
+            image = decode_photo(data, info)
+        else:
+            image = Image.open(BytesIO(data), formats=["WEBP"])
+        with image:
             if image.size != (info["width"], info["height"]):
                 raise ValueError("Invalid photo size")
             if canopy_fraction(image) >= minimum_green:
@@ -101,7 +106,7 @@ def main(argv=None):
                           minimum_observations=args.minimum_observations)
     edits = ((k, measured_edits(field, reader, k, step=args.step, max_views=args.max_views,
                                 min_motion=args.min_motion, edge_budget=args.edge_budget)) for k in ids)
-    write_edits(reader, args.out, edits, step=args.step, method="gzip")
+    write_edits(reader, args.out, edits, step=args.step, method="gzip", inherit=True)
     manifest = args.out/"manifest.json"
     report = EditReader(reader, manifest).verify()
     descriptor = write_paged_index(manifest, rows_per_page=12)

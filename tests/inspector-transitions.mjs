@@ -5,6 +5,7 @@ import {readFile} from 'node:fs/promises';
 import {setImmediate as tick} from 'node:timers/promises';
 import {createContext, SourceTextModule, SyntheticModule} from 'node:vm';
 import * as transitions from '../web/multiview-transition.mjs';
+import * as ancestry from '../web/ancestry.mjs';
 
 const source = await readFile(new URL('../examples/inspect.mjs',import.meta.url),'utf8');
 const noop = () => {};
@@ -95,10 +96,11 @@ async function inspect(shared=false) {
     },
     './select.mjs':{selectDetail:()=>({patches:requested?[{id:0,level:requested,photoLevel:photo}]:[]})},
     './multiview-transition.mjs':transitions,
+    './ancestry.mjs':ancestry,
     './multiview-light-field.mjs':{lightPage:noop,fetchLightField:noop},
     './multiview-lighting.mjs':{createLighting:noop,installLighting:noop,lightProfile:noop},
     './multiview-gpu.mjs':{
-      installBaseWire:noop,supportsGpuPatches:()=>true,
+      installBaseWire:noop,supportsGpuPatches:()=>true,canonicalIndices:()=>new Uint32Array([0,1,2]),
       createGpuPatch(three,data,spec){
         const draw = {
           level:data.level,mesh:{material:{},visible:false},triangles:4**data.level,

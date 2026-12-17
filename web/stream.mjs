@@ -2,6 +2,9 @@
 // scheduling, cache lifetime, and upload of the yielded geometry or images.
 import {decodePatch, gzipStream, ParentTopologyCache} from './multiview-refinement-codec.mjs';
 import {readDetailRange,validateBands} from './detail-stream.mjs';
+import {chartCodec,checkChartImage} from './base-charts.mjs';
+import {ValenceDecoder,decodeValence} from './valence.mjs';
+import {verifyBasis} from './ancestry.mjs';
 
 function check(condition, message) {
   if (!condition) throw new Error(message);
@@ -92,10 +95,11 @@ async function exact(stream, length, signal) {
 function parseHeader(bytes, segments, maxGeometryBytes, maxPagePixels) {
   const prefix = new DataView(bytes.buffer);
   const magic = prefix.getUint32(0);
-  check((magic === 0x4d564d31 || magic === 0x4d564d32) &&
+  const compact=magic===0x4d564d33;
+  check((magic === 0x4d564d31 || magic === 0x4d564d32 || compact) &&
     prefix.getUint32(4, true) === bytes.length-8, 'Invalid base header');
   const h = JSON.parse(new TextDecoder('utf-8', {fatal:true}).decode(bytes.subarray(8)));
-  check(h && h.geometryCoding === (magic === 0x4d564d32 ? 'predict-v1' : undefined),
+  check(h && h.geometryCoding === (compact?'valence-v1':magic === 0x4d564d32 ? 'predict-v1' : undefined),
     'Unknown geometry coding');
   check(integer(h.vertices, 1, 0x7fffffff) && integer(h.triangles, 1, 0xffffffff) &&
     h.geometryBytes === segments[1].bytes && 6*h.vertices+12*h.triangles <= maxGeometryBytes,
@@ -104,13 +108,18 @@ function parseHeader(bytes, segments, maxGeometryBytes, maxPagePixels) {
   check(vec(h.min) && vec(h.extent) && h.extent.every((n, i) => n > 0 &&
     Number.isFinite(h.min[i]+n)), 'Invalid geometry bounds');
   check(Array.isArray(h.pages) && h.pages.length === segments.length-2, 'Invalid page count');
+  if (segments[1].blocks) check(compact && segments[1].blocks.length ===
+    1+Math.ceil(h.vertices/65536)+Math.ceil(h.triangles/65536), 'Invalid geometry block count');
   let triangles = 0;
   for (const [i, page] of h.pages.entries()) {
-    check(page?.resolution === 4 && page.bytes === segments[i+2].bytes &&
+    const packed=page?.codec===chartCodec, pitch=packed?4:6;
+    check((page?.codec===undefined || compact && packed) &&
+      page?.resolution === 4 && page.bytes === segments[i+2].bytes &&
       page.bytes >= 20 && page.width*page.height <= maxPagePixels &&
       !('compactCharts' in page) && [page.width,page.height].every(n =>
-        integer(n, 6, 16383) && n%6 === 0) &&
-      integer(page.triangles, 1, page.width*page.height/36), 'Invalid page layout');
+        integer(n, pitch, 16383) && n%pitch === 0) &&
+      integer(page.triangles, 1, page.width*page.height/(pitch*pitch)), 'Invalid page layout');
+    if (packed) page.compactCharts=true;
     triangles += page.triangles;
     Object.freeze(page);
   }
@@ -194,7 +203,7 @@ function restore(bytes, header) {
  * digest identifies the base in that descriptor. It is not rehashed here.
  * Consume through EOF before publishing any model or opening its details. */
 export async function* readBase(stream, transfer,
-  {maxGeometryBytes=128*MiB, maxPagePixels=8192**2, signal}={}) {
+  {maxGeometryBytes=128*MiB, maxPagePixels=8192**2, signal, onGeometryBlock, basis, timeSliceMs}={}) {
   let parts, digest;
   try {
     signal?.throwIfAborted();
@@ -205,19 +214,64 @@ export async function* readBase(stream, transfer,
     parts = Array.from(transfer.segments, (p, i) => {
       check(hash(p?.sha256) && integer(p.bytes, i ? 1 : 9,
         i ? (i === 1 ? maxGeometryBytes : 96*MiB) : 4*MiB+8), 'Invalid transfer segment');
-      return {bytes:p.bytes, sha256:p.sha256};
+      const part={bytes:p.bytes,sha256:p.sha256};
+      if (p.blocks!==undefined) {
+        check(i===1 && Array.isArray(p.blocks) && integer(p.blocks.length,3,2048),
+          'Invalid geometry block directory');
+        part.blocks=Array.from(p.blocks,b=>{
+          check(hash(b?.sha256) && integer(b.bytes,12,MiB+8),'Invalid geometry block');
+          return {bytes:b.bytes,sha256:b.sha256};
+        });
+        check(part.blocks.reduce((sum,b)=>sum+b.bytes,0)===p.bytes,'Incorrect block total');
+      }
+      return part;
     });
   } catch (error) {
     cancel(stream, error);
     throw error;
   }
-  let header, source, i = 0;
-  for await (const bytes of split(stream, parts.map(p => p.bytes), signal)) {
-    await authenticate(bytes, parts[i]);
+  let header, source, i = 0, decoder, packed, written=0, blockIndex=0;
+  const lengths=parts.flatMap(p=>p.blocks?p.blocks.map(b=>b.bytes):[p.bytes]);
+  for await (const bytes of split(stream, lengths, signal)) {
+    const blocks=parts[i].blocks;
+    await authenticate(bytes, blocks?blocks[blockIndex]:parts[i]);
     signal?.throwIfAborted();
     if (i === 0) {
       header = parseHeader(bytes, parts, maxGeometryBytes, maxPagePixels);
+      check((header.inheritance!==undefined)===!!basis &&
+        (!basis || header.geometryCoding==='valence-v1' && basis.childSha256===digest),
+        'Missing or incompatible parent binding');
+      if (basis) Object.freeze(header.inheritance);
       yield {type:'header', header};
+    } else if (blocks) {
+      if (!blockIndex) {
+        decoder=new ValenceDecoder(header,bytes,maxGeometryBytes,basis);
+        packed=new Uint8Array(parts[i].bytes);
+      } else {
+        const start=decoder.offset, xyz=start<header.vertices*6;
+        if(timeSliceMs===undefined)decoder.push(bytes);
+        else await decoder.pushAsync(bytes,{signal,timeSliceMs});
+        if (onGeometryBlock) {
+          const stride=xyz?6:12;
+          await onGeometryBlock({kind:xyz?'vertices':'triangles',
+            first:(xyz?start:start-header.vertices*6)/stride,
+            count:(decoder.offset-start)/stride, bytes:decoder.output.slice(start,decoder.offset)});
+          signal?.throwIfAborted();
+        }
+      }
+      packed.set(bytes,written);
+      written+=bytes.length;
+      if (++blockIndex<blocks.length) continue;
+      await authenticate(packed,parts[i]);
+      signal?.throwIfAborted();
+      source=decoder.finish();
+      packed=decoder=null;
+      const roots=basis?await verifyBasis(basis,source,{signal,timeSliceMs}):undefined;
+      yield {type:'geometry',source,roots};
+    } else if (i === 1 && header.geometryCoding==='valence-v1') {
+      source=decodeValence(bytes,header,maxGeometryBytes,basis);
+      const roots=basis?await verifyBasis(basis,source,{signal,timeSliceMs}):undefined;
+      yield {type:'geometry',source,roots};
     } else if (i === 1) {
       const length = header.vertices*6+header.triangles*12;
       const decoded = await exact(gzipStream(bytes,length), length, signal);
@@ -234,7 +288,8 @@ export async function* readBase(stream, transfer,
       yield {type:'geometry', source};
     } else {
       const page = header.pages[i-2];
-      checkWebP(bytes, page.width, page.height);
+      if (page.codec===chartCodec) checkChartImage(bytes,page);
+      else checkWebP(bytes, page.width, page.height);
       yield {type:'page', page:i-2, bytes};
     }
     i++;
@@ -330,7 +385,7 @@ function validateIndex(header, index) {
         integer(level.observedEdges, level.movedEdges, level.edges) &&
         integer(level.guardedEdges, 0, level.observedEdges-level.movedEdges) &&
         (level.indices === undefined || (i === 0 && level.indices === 'runs')) &&
-        (sparse || level.coding === 'dense' || level.coding === undefined),
+        (sparse || level.coding === 'dense' || level.coding === 'range' || level.coding === undefined),
         'Invalid geometry level');
       const indices = i === 0 ? count : 0;
       const minPayload = sparse ? 4+2*level.movedEdges : level.edges;

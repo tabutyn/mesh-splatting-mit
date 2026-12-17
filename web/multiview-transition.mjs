@@ -16,7 +16,11 @@ export class MeshTransition {
     // Avoid skipping an entire transition after a suspended tab or long decode.
     const step=this.durationMs===0?2:Math.min(elapsedMs/this.durationMs,.25);
     const current=Math.min(available,this.position);
-    const next=current+Math.min(step,Math.max(-step,goal-current));
+    let next=current+Math.min(step,Math.max(-step,goal-current));
+    // A variable frame interval must not skip over the shared surface.
+    // Land on it in either direction before changing the active topology.
+    if (this.durationMs && (current<1 && next>1 || current>1 && next<1)) next=1;
+    if (Math.abs(next-1)<1e-9 && goal!==next && Math.abs(goal-1)>=1e-9) next=1;
     this.position=Math.abs(next-goal)<1e-9?goal:next;
     // An entering child is drawn on its exact parent surface on frame zero.
     const level=this.position===0&&goal>0?1:Math.ceil(this.position);

@@ -95,6 +95,19 @@ try {
   assert.ok(mid.fine===0 && mid.mid>0 && mid.total<initial.total);
   const base = await position(0);
   assert.ok(base.base===base.total && base.total<mid.total);
+  if (process.argv[3]==='hierarchy') {
+    assert.ok(await byId('overviewHint').isVisible());
+    const capture = () => page.screenshot({clip:{x:396,y:130,width:390,height:460}});
+    const before=await capture();
+    assert.deepEqual(await position(-.5),base);
+    const partial=await capture();
+    assert.ok(!before.equals(partial),'The intermediate surface did not move');
+    assert.deepEqual(await position(-1),base);
+    const parent=await capture();
+    assert.ok(!parent.equals(partial),'Intermediate and overview surfaces are identical');
+    assert.deepEqual(await position(0),base);
+    assert.ok(before.equals(await capture()),'The reverse morph missed its original endpoint');
+  }
   assert.deepEqual(await position(2),initial);
   assert.equal(ranges.length,loaded,'A diagnostic control fetched another range');
 

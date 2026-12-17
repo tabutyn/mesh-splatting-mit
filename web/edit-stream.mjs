@@ -186,8 +186,8 @@ export async function readEditPage(bytes,doc,page) {
   return rows;
 }
 
-export async function decodeVerifiedEdit(bytes, record, parentFaces) {
-  const b = await decodeEditBatch(await verify(bytes,record),{parentFaces});
+export async function decodeVerifiedEdit(bytes, record, parentFaces, parentIndices) {
+  const b = await decodeEditBatch(await verify(bytes,record),{parentFaces,parentIndices});
   check(b.remove.length === record.remove && b.anchors.length === 3*record.vertices &&
     b.faces.length === 3*record.faces, 'dimensions differ from index');
   batchSource.set(b,record.sha256);
@@ -229,7 +229,7 @@ export async function decodePrecisionDelta(bytes,record,coarse) {
   return delta;
 }
 
-export async function* editBatches(doc, id, read, {signal,precision=true,onRow}={}) {
+export async function* editBatches(doc, id, read, {signal,precision=true,onRow,parentIndices}={}) {
   signal?.throwIfAborted();
   const page = editIndexPage(doc,id);
   let rows = doc.tiles;
@@ -259,7 +259,7 @@ export async function* editBatches(doc, id, read, {signal,precision=true,onRow}=
     return bytes;
   }
   for (const [index,record] of tile.batches.entries()) {
-    const batch = await decodeVerifiedEdit(await get(record),record,tile.parentFaces);
+    const batch = await decodeVerifiedEdit(await get(record),record,tile.parentFaces,parentIndices);
     for (const face of batch.remove) {
       check(!removed.has(face),'duplicate removal');
       removed.add(face);

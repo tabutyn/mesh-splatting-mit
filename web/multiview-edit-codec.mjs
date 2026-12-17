@@ -220,7 +220,80 @@ function readUV(cursor, anchors, faces, simplex) {
   return uv;
 }
 
-function unpack(raw, p, r, n, f, flags) {
+function mask(cursor,n) {
+  const bytes=cursor.take(Math.ceil(n/8));
+  if(n%8)check(!(bytes[bytes.length-1]>>>(n%8)),'nonzero bit padding');
+  return bytes;
+}
+
+function inherited(cursor,p,r,n,parent) {
+  check(parent instanceof Uint32Array && parent.length===p*3,'missing canonical parent indices');
+  const bytes=cursor.take(4);
+  const crc=new DataView(bytes.buffer,bytes.byteOffset,4).getUint32(0,true);
+  const remove=new Uint32Array(r), layout=cursor.byte();
+  if(layout===1) {
+    const range=cursor.take(8), v=new DataView(range.buffer,range.byteOffset,8);
+    const start=v.getUint32(0,true), span=v.getUint32(4,true);
+    check(span>=r && span<=p-start,'invalid removal span');
+    const bits=mask(cursor,span);
+    let k=0;
+    for(let i=0;i<span;i++)if(bits[i>>3]&(1<<(i&7)))remove[k++]=start+i;
+    check(k===r && remove[0]===start && remove[r-1]===start+span-1,'invalid removal bitmap');
+  }else{
+    check(layout===0,'invalid removal encoding');
+    let first=0;
+    for(let i=0;i<r;i++){
+      const id=first+cursor.uint();
+      check(id<p,'invalid removal index');
+      remove[i]=id;
+      first=id+1;
+    }
+  }
+  // Canonicalize by first use. GPU and CPU IDs need not have the same
+  // numerical values, but their equality pattern must match exactly.
+  const local=new Map(), faces=new Uint32Array(r*3);
+  const words=new DataView(faces.buffer);
+  for(let i=0;i<r;i++){
+    for(let j=0;j<3;j++){
+      const id=parent[remove[i]*3+j];
+      let k=local.get(id);
+      if(k===undefined){k=local.size;local.set(id,k);}
+      words.setUint32(4*(3*i+j),k,true);
+    }
+  }
+  check(local.size===n && (~updateCRC(-1,new Uint8Array(faces.buffer))>>>0)===crc,
+    'wrong parent topology');
+  if(new Uint8Array(new Uint16Array([1]).buffer)[0]!==1)
+    for(let i=0;i<faces.length;i++)faces[i]=words.getUint32(i*4,true);
+  for(let i=0;i<faces.length;i+=3)check(faces[i]!==faces[i+1] && faces[i]!==faces[i+2] &&
+    faces[i+1]!==faces[i+2],'degenerate parent triangle');
+  const present=mask(cursor,n), ids=new Uint32Array(n), delta=new Int32Array(3*n);
+  let count=0;
+  for(let i=0;i<n;i++)if(present[i>>3]&(1<<(i&7)))ids[count++]=i;
+  for(let first=0;first<count;first+=512){
+    const size=Math.min(count-first,512);
+    for(let j=0;j<3;j++){
+      const width=cursor.byte();
+      check(width<=32,'invalid displacement width');
+      for(let b=0;b<width;b++){
+        const plane=mask(cursor,size);
+        if(b===width-1)check(plane.some(Boolean),'redundant displacement plane');
+        for(let i=0;i<size;i++)delta[3*ids[first+i]+j]|=((plane[i>>3]>>>(i&7))&1)<<b;
+      }
+      for(let i=0;i<size;i++){
+        const k=3*ids[first+i]+j,z=delta[k];
+        delta[k]=(z>>>1)^-(z&1);
+      }
+    }
+  }
+  for(let i=0;i<count;i++){
+    const k=3*ids[i];
+    check(delta[k] || delta[k+1] || delta[k+2],'inactive displacement marked active');
+  }
+  return {remove,faces,delta};
+}
+
+function unpack(raw, p, r, n, f, flags, parent) {
   const cursor = new Cursor(raw);
   function indices(target, stride, gaps = false) {
     let previous = 0;
@@ -232,9 +305,10 @@ function unpack(raw, p, r, n, f, flags) {
     }
     return target;
   }
-  const remove = indices(new Uint32Array(r), 1, true);
+  const shared=flags===3?inherited(cursor,p,r,n,parent):null;
+  const remove = shared?.remove ?? indices(new Uint32Array(r), 1, true);
   const anchors = new Uint32Array(3*n);
-  if (flags !== 2) {
+  if (flags < 2) {
     indices(anchors, 3);
     const weights = cursor.take(4*n);
     for (let i = 0; i < n; ++i) {
@@ -244,10 +318,10 @@ function unpack(raw, p, r, n, f, flags) {
       anchors[i*3+2] = c;
     }
   }
-  const delta = new Int32Array(3*n);
-  for (let axis = 0; axis < 3; ++axis) readAxis(cursor, delta, axis, n);
-  const faces = triangles(cursor, n, f);
-  if (flags === 2) {
+  const delta = shared?.delta ?? new Int32Array(3*n);
+  if (!shared) for (let axis = 0; axis < 3; ++axis) readAxis(cursor, delta, axis, n);
+  const faces = shared?.faces ?? triangles(cursor, n, f);
+  if (flags >= 2) {
     cursor.finish();
     const uv = new Uint16Array(f*6);
     let next = 0;
@@ -285,7 +359,7 @@ function unpack(raw, p, r, n, f, flags) {
 }
 
 /** Decode a complete batch, leaving the parent untouched on any failure. */
-export async function decodeEditBatch(bytes, {parentFaces, signal} = {}) {
+export async function decodeEditBatch(bytes, {parentFaces, parentIndices, signal} = {}) {
   signal?.throwIfAborted();
   if (bytes instanceof ArrayBuffer) bytes = new Uint8Array(bytes);
   check(bytes instanceof Uint8Array && bytes.length >= 36 && bytes.length <= 36 + limit,
@@ -294,15 +368,18 @@ export async function decodeEditBatch(bytes, {parentFaces, signal} = {}) {
   const word = i => view.getUint32(i, true);
   const flags = view.getUint16(6, true);
   check(view.getUint32(0) === 0x4d564432 && bytes[4] === 1 && bytes[5] < 2 &&
-        (flags === 0 || (flags <= 2 && word(20) > 0)), 'invalid header');
+        (flags === 0 || (flags <= 2 && word(20) > 0) ||
+         (flags===3 && word(20)>0 && bytes[5]===0)), 'invalid header');
   const p = word(8), r = word(12), n = word(16), f = word(20), size = word(24);
   check(p === parentFaces && p >= 1 && p <= 2**20, 'invalid parent face count');
   check(r <= p && n <= 2**18 && f <= 2**18 &&
         ((n >= 3 && f > 0) || (!n && !f && r > 0)), 'invalid edit counts');
   const tags = flags === 1 ? Math.ceil(9*f/8) : 0;
-  if (flags === 2) check(r === f && n <= 3*f, 'invalid correction counts');
-  const min = flags === 2 ? r + 2*f + 5 : r + 8*n + 4*f + 3 + (flags ? tags : 12*f);
-  const max = flags === 2 ? 3*r + 15*n + 10*f + 3 : 3*r + 25*n + 26*f + 3 + tags;
+  if (flags >= 2) check(r === f && n <= 3*f, 'invalid correction counts');
+  const min = flags===3 ? 5+Math.min(r,8+Math.ceil(r/8))+Math.ceil(n/8) :
+    flags === 2 ? r + 2*f + 5 : r + 8*n + 4*f + 3 + (flags ? tags : 12*f);
+  const max = flags===3 ? 5+Math.max(3*r,8+Math.ceil(p/8))+Math.ceil(n/8)+12*n+3*Math.ceil(n/512)+96 :
+    flags === 2 ? 3*r + 15*n + 10*f + 3 : 3*r + 25*n + 26*f + 3 + tags;
   check(size >= min && size <= Math.min(limit, max) &&
         word(28) === bytes.length-36 && word(28) > 0, 'invalid payload size');
   const payload = bytes.subarray(36);
@@ -311,5 +388,5 @@ export async function decodeEditBatch(bytes, {parentFaces, signal} = {}) {
   const raw = bytes[5] ? decodeRans(payload, size, flags === 2 ? 3 : 9)
                        : await inflate(payload, size, signal);
   signal?.throwIfAborted();
-  return unpack(raw, p, r, n, f, flags);
+  return unpack(raw, p, r, n, f, flags, parentIndices);
 }

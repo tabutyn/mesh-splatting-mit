@@ -1,14 +1,13 @@
 """Transcode the 4x4 charts of an MVM overview into progressive MSP1 packets."""
 
 from hashlib import sha256
-from io import BytesIO
 import json
 from pathlib import Path
 import struct
 
 import numpy as np
-from PIL import Image
 
+from .base_charts import pixels
 from .core import Mesh, Model
 from .lod import read_base
 from .progressive import _ENTRY, _HEADER, pack
@@ -56,13 +55,11 @@ def encode_overview(source, dest, *, range_bytes=2 << 20, color_step=1):
         header = json.loads(f.read(size))
         f.seek(header["geometryBytes"], 1)
         for start, page in zip(base.starts, base.pages):
-            w, h, count = (page[k] for k in ("width", "height", "triangles"))
-            with Image.open(BytesIO(f.read(page["bytes"]))) as image:
-                if image.size != (w, h):
-                    raise ValueError("Inconsistent overview page dimensions")
-                atlas = np.asarray(image.convert("RGB")).reshape(h//6, 6, w//6, 6, 3)
-                ids = np.arange(count)
-                charts[start:start+count] = atlas[ids//(w//6), 1:5, ids%(w//6), 1:5]
+            atlas = pixels(f.read(page["bytes"]), page)
+            h, w, _ = atlas.shape
+            count = page["triangles"]
+            ids = np.arange(count)
+            charts[start:start+count] = atlas.reshape(h//4, 4, w//4, 4, 3)[ids//(w//4), :, ids%(w//4)]
     # Keep the affine transform outside the file so the position values stay
     # exactly representable as unsigned shorts in the GPU path.
     grid = np.rint((base.vertices - header["min"]) / header["extent"] * 65535)

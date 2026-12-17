@@ -6,13 +6,13 @@ from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from io import BytesIO
 import json
-import math
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
 from .lod import Reader, _int, _sha
+from ._photo_search import score as photo_quality, search
 
 BANDS = "avif-rows-v1"
 
@@ -59,7 +59,7 @@ def _encode_band(array, quality, sampling):
     return data, np.asarray(_image(data, "AVIF", image.size))
 
 
-def _encode_photo(data, spec, count, min_psnr):
+def _encode_photo(data, spec, count, min_psnr, speeds=()):
     cols, rows, r = _layout(spec)
     if "codec" in spec or not _int(count, 1, cols*rows):
         raise ValueError("Expected original WebP charts")
@@ -69,18 +69,22 @@ def _encode_photo(data, spec, count, min_psnr):
     # Both bands contain complete charts, never half of a filter footprint.
     pixels = source.reshape(rows, r+2, cols, r+2, 3)[:, 1:-1, :, 1:-1].reshape(rows*r, cols*r, 3)
     cut = rows//2*r
-    y, x = np.indices((r, r))
     for quality, sampling in [(68 if r <= 8 else 62, "4:2:0"), (71, "4:4:4")]:
         a, top = _encode_band(pixels[:cut], quality, sampling)
         b, bottom = _encode_band(pixels[cut:], quality, sampling)
         if len(a)+len(b)+128 >= len(data):
             continue
-        # Measure only addressable taps, including the bilinear diagonal apron.
-        d = np.vstack((top, bottom)).astype(np.float32) - pixels
-        charts = d.reshape(rows, r, cols, r, 3).swapaxes(1, 2).reshape(-1, r, r, 3)
-        mse = np.mean(np.square(charts[:count, x+y <= r]), dtype=np.float64)
-        score = 10*math.log10(255**2/max(1.e-12, mse))
+        score, p01 = photo_quality(pixels, np.vstack((top, bottom)), r, count)
         if score >= min_psnr:
+            target = score, p01
+            seed = None
+            for speed in speeds:
+                candidate = search(pixels, r, count, target, speed=speed, seed=seed)
+                if candidate is not None:
+                    first, second, q, whole, _ = candidate
+                    if len(first)+len(second) < len(a)+len(b):
+                        a, b, score = first, second, whole
+                        seed = max(1, q-1)
             return a+b, dict(codec=BANDS, prefixBytes=len(a), prefixSha256=sha256(a).hexdigest()), score
     return data, {}, None
 
@@ -112,11 +116,13 @@ class _Writer:
         return location
 
 
-def pack_detail(base, manifest, output, *, workers=2, min_psnr=36., limit=96_000_000):
+def pack_detail(base, manifest, output, *, workers=2, min_psnr=36., limit=96_000_000, speeds=()):
     """Preserve all geometry codes, packing the two per-tile levels together."""
     from .photos import _local
 
-    if not _int(workers, 1, 16) or not _int(limit, 1, 100_000_000) or not 0 < min_psnr < 100:
+    if (not _int(workers, 1, 16) or not _int(limit, 1, 100_000_000) or not 0 < min_psnr < 100
+            or not isinstance(speeds, (tuple, list)) or not all(_int(s, 0, 10) for s in speeds)
+            or len(set(speeds)) != len(speeds)):
         raise ValueError("Invalid detail packing settings")
     reader = Reader(base, manifest)
     paths = [_local(reader.root, b) for b in reader.bundles]
@@ -161,7 +167,7 @@ def pack_detail(base, manifest, output, *, workers=2, min_psnr=36., limit=96_000
                     old_size += len(data)
                     dest = {k: spec[k] for k in ("width", "height", "resolution")}
                     refs[key] = spec, dest
-                    pending.append((pool.submit(_encode_photo, data, spec, tile["baseTriangles"], min_psnr),
+                    pending.append((pool.submit(_encode_photo, data, spec, tile["baseTriangles"], min_psnr, speeds),
                                     dest, photos[i]))
                     if len(pending) >= 2*workers:
                         drain()
@@ -187,8 +193,11 @@ def main():
     parser.add_argument("--out", required=True)
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--min-psnr", type=float, default=36.)
+    parser.add_argument("--search-speeds", type=int, nargs="+", default=(), metavar="N",
+                        help="Try extra AVIF speeds (0–10) against both baseline quality scores")
     args = parser.parse_args()
-    print(json.dumps(pack_detail(args.base, args.manifest, args.out, workers=args.workers, min_psnr=args.min_psnr)))
+    print(json.dumps(pack_detail(args.base, args.manifest, args.out, workers=args.workers,
+                                 min_psnr=args.min_psnr, speeds=args.search_speeds)))
 
 
 if __name__ == "__main__":

@@ -99,20 +99,47 @@ def test_rejects_mismatched_input_and_external_files(fixture):
         resources(*fixture[:3])
 
 
-def test_inspector_browser():
+@pytest.mark.parametrize("hierarchy", [False, True])
+def test_inspector_browser(tmp_path, hierarchy):
     """Exercise the installed CLI's generated package and the real example server."""
     demo = os.environ.get("MESHSPLAT_DEMO")
     if not demo:
         pytest.skip("Set MESHSPLAT_DEMO to the generated, lit two-level example")
     root = Path(demo)
-    files = resources(root/"scene.mvm", root/"stream"/"manifest.json",
-                      Path(os.environ["MESHSPLAT_THREE"]), root/"scene.mvl")
+    base, manifest, light = root/"scene.mvm", root/"stream"/"manifest.json", root/"scene.mvl"
+    deps, args = {}, []
+    if hierarchy:
+        import shutil
+        from meshsplat.compact import compact
+        from meshsplat.hierarchy import build
+
+        parent, links = tmp_path/"parent.mvm", tmp_path/"ancestry.bin"
+        build(base, parent, links, speed=9)
+        report = compact(base, tmp_path/"fine.mvm", parent=parent, links=links)
+        base = tmp_path/"fine.mvm"
+        # The lossless repack retains all quantized IDs, geometry and charts.
+        # Only the base byte digest changes on these generated fixtures.
+        shutil.copytree(manifest.parent, tmp_path/"stream")
+        manifest = tmp_path/"stream"/"manifest.json"
+        field = bytearray(light.read_bytes())
+        meta = json.loads(light.with_suffix(".mvl.json").read_bytes())
+        assert field[12:44].hex() == meta["baseSha256"] == report["sourceSha256"]
+        field[12:44] = bytes.fromhex(report["sha256"])
+        light = tmp_path/light.name
+        light.write_bytes(field)
+        meta.update(baseSha256=report["sha256"], sha256=sha256(field).hexdigest())
+        light.with_suffix(".mvl.json").write_text(json.dumps(meta))
+        package = json.loads(manifest.read_bytes())
+        manifest.write_text(json.dumps(dict(package, baseSha256=report["sha256"])))
+        deps = dict(parent_mesh=parent, links=links)
+        args = ["hierarchy"]
+    files = resources(base, manifest, Path(os.environ["MESHSPLAT_THREE"]), light, **deps)
     script = Path(__file__).with_name("inspector-browser.mjs")
     with serve(files) as server:
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            subprocess.run(["node", str(script), server.url], check=True, timeout=200)
+            subprocess.run(["node", str(script), server.url, *args], check=True, timeout=200)
         finally:
             server.shutdown()
             thread.join()

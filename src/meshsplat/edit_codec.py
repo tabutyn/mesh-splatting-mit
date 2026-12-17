@@ -12,6 +12,8 @@ import zlib
 
 import numpy as np
 
+from . import _inherited
+
 
 @dataclass(frozen=True)
 class EditBatch:
@@ -314,8 +316,8 @@ def _decode_context(cursor, remaining):
     return bytes(out)
 
 
-def encode_batch(batch, *, parent_faces, method="auto"):
-    """Encode one lossless batch with gzip, context rANS or the smaller of both."""
+def encode_batch(batch, *, parent_faces, method="auto", parent_indices=None):
+    """Optionally reuse verified parent connectivity for exact corrections."""
     _check(method in ("auto", *_METHODS), "unknown compression method")
     batch = _validated(batch, parent_faces)
     variants = _predictions(batch)
@@ -323,15 +325,18 @@ def encode_batch(batch, *, parent_faces, method="auto"):
     for flags, lanes in variants.items():
         if method != "rans":
             raw = b"".join(lanes)
-            candidates.append((0, flags, gzip.compress(raw, compresslevel=6, mtime=0)))
+            candidates.append((0, flags, gzip.compress(raw, compresslevel=6, mtime=0), len(raw)))
         if method != "gzip":
             # Reuse identical contexts across UV variants within this batch.
             for lane in lanes:
                 if lane not in contexts:
                     contexts[lane] = _encode_context(lane)
-            candidates.append((1, flags, b"".join(contexts[lane] for lane in lanes)))
-    mode, flags, payload = min(candidates, key=lambda x: (len(x[2]), x[0], x[1]))
-    size = sum(map(len, variants[flags]))
+            candidates.append((1, flags, b"".join(contexts[lane] for lane in lanes),
+                               sum(map(len, lanes))))
+    if parent_indices is not None and method != "rans" and 2 in variants:
+        for raw in _inherited.candidates(batch, parent_indices, parent_faces, variants[2][0]):
+            candidates.append((0, 3, gzip.compress(raw, compresslevel=9, mtime=0), len(raw)))
+    mode, flags, payload, size = min(candidates, key=lambda x: (len(x[2]), x[0], x[1]))
     _check(max(size, len(payload)) <= _MAX_BYTES, "oversized batch")
     head = _HEADER.pack(b"MVD2", 1, mode, flags, parent_faces, len(batch.remove),
                         len(batch.anchors), len(batch.faces), size, len(payload), 0)[:-4]
@@ -344,11 +349,13 @@ def inspect_batch(data):
     _check(_HEADER.size <= len(data) <= _HEADER.size + _MAX_BYTES, "invalid batch length")
     magic, version, mode, flags, p, r, n, f, size, length, crc = _HEADER.unpack_from(data)
     _check(magic == b"MVD2" and version == 1 and mode < 2 and
-           (flags == 0 or (flags in (1, 2) and f > 0)), "invalid header")
+           (flags == 0 or (flags in (1, 2) and f > 0)
+            or (flags == 3 and f > 0 and mode == 0)), "invalid header")
     _counts(p, r, n, f)
-    if flags == 2:
+    if flags in (2, 3):
         _check(r == f and n <= 3*f, "invalid correction counts")
-        minimum, maximum = r + 2*f + 5, 3*r + 15*n + 10*f + 3
+        minimum, maximum = (_inherited.bounds(p, r, n) if flags == 3 else
+                            (r + 2*f + 5, 3*r + 15*n + 10*f + 3))
     else:
         tags = (9*f+7)//8 if flags else 0
         minimum = r + 8*n + 4*f + 3 + (tags if flags else 12*f)
@@ -357,7 +364,7 @@ def inspect_batch(data):
            and length == len(data)-_HEADER.size and length > 0, "invalid payload size")
     _check(zlib.crc32(memoryview(data)[36:], zlib.crc32(data[:32])) == crc,
            "checksum mismatch")
-    return dict(method=_METHODS[mode], uvCoding=("planes", "simplex", "identity")[flags],
+    return dict(method=_METHODS[mode], uvCoding=("planes", "simplex", "identity", "inherited")[flags],
                 rawBytes=size, bytes=len(data),
                 parentFaces=p, removed=r, vertices=n, triangles=f)
 
@@ -446,13 +453,15 @@ def _read_simplex(cursor, anchors, faces):
     return uv.reshape(-1, 3, 2)
 
 
-def decode_batch(data, *, parent_faces):
+def decode_batch(data, *, parent_faces, parent_indices=None):
     """Decode and validate an entire edit before exposing any of its faces."""
     info = inspect_batch(data)
     r, n, f = info["removed"], info["vertices"], info["triangles"]
     _counts(parent_faces, r, n, f)
     _check(parent_faces == info["parentFaces"], "wrong parent face count")
-    correction = info["uvCoding"] == "identity"
+    inherited = info["uvCoding"] == "inherited"
+    correction = inherited or info["uvCoding"] == "identity"
+    _check(not inherited or parent_indices is not None, "missing parent indices")
     cursor = _Cursor(_inflate(bytes(data[_HEADER.size:]), info["method"], info["rawBytes"],
                               3 if correction else _LANES))
 
@@ -468,11 +477,14 @@ def decode_batch(data, *, parent_faces):
         planes = np.frombuffer(cursor.take(4*count), "u1").reshape(4, count)
         return planes.T.copy().view("<u2")
 
-    remove = indices(r, True)
-    if not correction:
-        anchors = np.column_stack((indices(n), pairs(n)))
-    delta = np.column_stack([_read_axis(cursor, n) for _ in range(3)]).astype(np.int32)
-    faces = _read_triangles(cursor, n, f)
+    if inherited:
+        remove, faces, delta = _inherited.decode(cursor, parent_faces, r, n, parent_indices)
+    else:
+        remove = indices(r, True)
+        if not correction:
+            anchors = np.column_stack((indices(n), pairs(n)))
+        delta = np.column_stack([_read_axis(cursor, n) for _ in range(3)]).astype(np.int32)
+        faces = _read_triangles(cursor, n, f)
     if correction:
         cursor.finish()
         anchors = _first_anchors(remove, faces, n)

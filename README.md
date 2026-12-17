@@ -88,6 +88,13 @@ the quantized geometry before gzip. The default MVM1 layout supports
 older readers. Both report position error, face collapse from rounding
 and the size of each page. Use the GLB for standard glTF tools.
 
+For a smaller base, [build a progressive MVM3 hierarchy](docs/hierarchy.md).
+The compactor uses vertex valence and local edge history to predict
+connectivity, and stores only the required residual bits. A dependent
+base reuses positions from its overview. The viewer unfolds one opaque
+surface from the overview and then refines nearby patches. You can
+also encode a standalone MVM3 with the original photo bytes.
+
 After fusion, [check the mesh against calibrated depth maps and sparse landmarks](docs/support.md)
 to filter weakly supported backgrounds and disconnected fragments. For
 difficult gaps, [compare stereo pairs across missing rays](docs/completion.md)

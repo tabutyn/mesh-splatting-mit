@@ -3,6 +3,8 @@
 import * as THREE from './three.module.js';
 import {createGpuPatch,installBaseWire,pullCorner,supportsGpuPatches} from './multiview-gpu.mjs';
 import {createEditView} from './multiview-edit-view.mjs';
+import {installParentMorph} from './ancestry.mjs';
+import {stagedAttributes} from './multiview-upload.mjs';
 import {nextParent,packGpuPatch} from './multiview-gpu-data.mjs';
 import {refinePatch} from './multiview-refinement-codec.mjs';
 import {MeshTransition,advancePhoto,blendPhotos} from './multiview-transition.mjs';
@@ -115,6 +117,17 @@ async function run() {
     check(renderer.getContext().getError()===0,'WebGL error');
     return pixels;
   }
+  // Chrome's --dump-dom virtual clock advances timers without requiring
+  // display refresh. Keep the real WebGL context and control only the clock.
+  const {requestAnimationFrame:raf,cancelAnimationFrame:cancel}=window;
+  try{
+    window.requestAnimationFrame=fn=>setTimeout(()=>fn(performance.now()),16);
+    window.cancelAnimationFrame=id=>clearTimeout(id);
+    await checkStagedUploads(renderer,draw);
+  }finally{
+    window.requestAnimationFrame=raf;
+    window.cancelAnimationFrame=cancel;
+  }
   const first=draw(page);
   check(chained===1,'Base hook was not preserved');
   equal(pixel(first,50,52),colors[1],'base A');
@@ -137,20 +150,23 @@ async function run() {
   const baseWire=draw(page), zero=draw(one,0), half=draw(one,.5), full=draw(one,1);
   equal(pixel(zero,56,56),colors[1],'new edge hidden');
   equal(pixel(full,56,56),[255,255,255],'new edge visible');
-  equal(pixel(half,56,56),[148,158,168],'partial wire');
+  equal(pixel(half,56,56),colors[1],'child edge has not reached the center');
+  equal(pixel(half,34,34),[255,255,255],'child edge grows from a corner');
   for (const image of [baseWire,zero,half,full,draw(two,0)]) {
     equal(pixel(image,56,135),[255,255,255],'inherited wire');
   }
   equal(pixel(draw(two,0),56,56),pixel(full,56,56),'L2 inherited wire');
   const clock=new MeshTransition(200);
+  style.wire.value=0;
+  inspect.value=1;
   const draws=[];
   for (const request of [2,2,2,0,0]) {
     const state=clock.advance(request,2,50);
-    draws.push(pixel(draw(one,state.amount),56,56)[0]);
+    draws.push(pixel(draw(one,state.amount),96,96)[0]);
   }
   check(draws[0]<draws[1] && draws[1]<draws[2] && draws[3]===draws[1] && draws[4]===draws[0],
     'Transition failed to reverse '+draws);
-  style.wire.value=0;
+  inspect.value=0;
   style.displaced.value=1;
   const old=draw(one,0),mid=draw(one,.5),marked=draw(one),inherited=draw(two,0),added=draw(two);
   equal(pixel(old,96,96),pixel(first,96,96),'No marker on parent');
@@ -284,6 +300,68 @@ async function run() {
 
 // Compare the two actual draw modes on a clipped, curved surface under a
 // perspective camera. Non-constant chart colors and fields expose UV drift.
+async function checkStagedUploads(renderer,draw){
+  const w=27,h=19,bytes=new Uint8Array(w*h*4);
+  for(let i=0;i<bytes.length;i+=4)bytes.set([i%255,(i*5)%253,(i*13)%251,255],i);
+  function page(pixels,amount){
+    const map=new THREE.DataTexture(pixels,w,h);
+    map.colorSpace=THREE.SRGBColorSpace;
+    map.minFilter=map.magFilter=THREE.LinearFilter;
+    map.needsUpdate=true;
+    const geometry=new THREE.BufferGeometry();
+    const attribute=(name,values,n)=>geometry.setAttribute(name,
+      new THREE.BufferAttribute(Uint16Array.from(values,v=>Math.round(v*65535)),n,true));
+    const xy=[0,0, 1,0, 0,1, 0,1, 1,0, 1,1];
+    const positions=xy.flatMap((v,i)=>i%2?[v,.5]:[v]);
+    attribute('position',positions,3);
+    attribute('uv',xy,2);
+    attribute('mvhParent',positions.map((v,i)=>i%3===0?v*.55:v),3);
+    geometry.setIndex(new THREE.BufferAttribute(Uint32Array.of(0,1,2,3,4,5),1));
+    const material=new THREE.MeshBasicMaterial({map,toneMapped:false});
+    installParentMorph(material,amount);
+    const mesh=new THREE.Mesh(geometry,material);
+    mesh.frustumCulled=false;
+    return mesh;
+  }
+  const amount={value:0},a=page(bytes,amount),b=page(null,amount),stats={};
+  const queue=stagedAttributes(THREE,renderer,stats,null,{bytesPerFrame:4*w*3,minVertices:1,indices:true});
+  queue.add(b.geometry);
+  await queue.atlas(b.material.map,bytes);
+  await queue.finish();
+  check(!stats.uploadFallback&&stats.atlasUploadSteps>1&&stats.atlasUploadBytes===bytes.length&&
+    stats.uploadBytes===120&&b.geometry.attributes.position.isGLBufferAttribute&&b.geometry.index.isGLBufferAttribute,
+    'Incorrect upload accounting '+JSON.stringify(stats));
+  const images=[];
+  for(const value of [0,.5,1]){
+    amount.value=value;
+    const expected=draw(a),actual=draw(b);
+    check(expected.every((x,i)=>x===actual[i]),'Staged upload changed a pixel at '+value);
+    images.push(actual);
+  }
+  check(images[1].some((x,i)=>x!==images[0][i])&&images[1].some((x,i)=>x!==images[2][i]),
+    'Missing interior morph');
+  check(b.geometry.userData.releaseParent()===36,'Missing morph buffer');
+  check(draw(b).every((x,i)=>x===images[2][i]),'Release changed the fine endpoint');
+  const index=b.geometry.index;
+  index.array.set([0,1,2],3);
+  index.addUpdateRange(3,3);
+  index.needsUpdate=true;
+  check(!index.updateRanges.length&&draw(b).some((x,i)=>x!==images[2][i]),'Ignored partial element update');
+  index.array.set([3,4,5],3);
+  index.needsUpdate=true;
+  check(draw(b).every((x,i)=>x===images[2][i]),'Failed to restore changed triangles');
+  const abort=new AbortController(),c=page(null,amount);
+  const pending=stagedAttributes(THREE,renderer,{},abort.signal,{minVertices:1});
+  pending.add(c.geometry);
+  await pending.atlas(c.material.map,bytes);
+  abort.abort();
+  await pending.finish().then(()=>check(false,'Expected abort'),e=>check(e.name==='AbortError','Wrong abort'));
+  check(!c.geometry.userData.releaseParent,'Interrupted queue retained the page');
+  for(const mesh of [a,b,c]){
+    mesh.geometry.dispose();mesh.material.map.dispose();mesh.material.dispose();
+  }
+}
+
 async function litGrid(renderer,draw,style) {
   const n=6,xyz=[],corners=[],uv=[],charts=[],positions=[];
   for(let j=0;j<n;j++)for(let i=0;i<n;i++){

@@ -21,8 +21,9 @@ def _expanded(base, page, patch):
     info = base.pages[page]
     width, height = info["width"], info["height"]
     face = patch.face_ids[patch.parents] - base.starts[page]
-    col = width // 6
-    origin = 6 * np.column_stack((face % col, face // col)) + 1.5
+    pitch = 4 if "codec" in info else 6
+    col = width // pitch
+    origin = pitch * np.column_stack((face % col, face // col)) + (pitch-3)/2
     uv = (origin[:, None, :] + 3 * patch.uv) / np.array([width, height])
     corners = np.empty(patch.faces.shape, dtype=_CORNER)
     corners["xyz"] = patch.vertices[patch.faces]

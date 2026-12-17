@@ -576,22 +576,20 @@ def chart_image(colors, resolution):
 
 
 def _base_charts(path):
+    from .base_charts import pixels
+    from .predict import validate_coding
     with path.open("rb") as stream:
         magic, length = struct.unpack("<4sI", stream.read(8))
-        if magic not in (b"MVM1", b"MVM2"):
-            raise ValueError("Expected an MVM1 or MVM2 base")
         meta = json.loads(stream.read(length))
+        validate_coding(magic, meta)
         stream.seek(meta["geometryBytes"], 1)
         u, v = _grid(4)
         for page in meta["pages"]:
-            with Image.open(BytesIO(stream.read(page["bytes"]))) as image:
-                if image.size != (page["width"], page["height"]) or image.format != "WEBP":
-                    raise ValueError("Base texture dimensions or format changed")
-                cols = image.width // 6
-                row = np.arange(page["triangles"])[:, None]
-                atlas = np.asarray(image.convert("RGB"))
-                charts = atlas[(row//cols)*6+1+v, (row%cols)*6+1+u]
-                del atlas
+            atlas = pixels(stream.read(page["bytes"]), page)
+            cols = atlas.shape[1] // 4
+            row = np.arange(page["triangles"])[:, None]
+            charts = atlas[(row//cols)*4+v, (row%cols)*4+u]
+            del atlas
             yield charts
 
 

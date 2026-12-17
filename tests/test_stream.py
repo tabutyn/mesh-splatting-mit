@@ -89,6 +89,45 @@ def test_progressive_chart_gutters_and_prefix_digest():
         decode_photo(data[:-1], spec)
 
 
+def test_chart_search_measures_only_live_filter_taps():
+    from meshsplat._photo_search import extend, score
+
+    pixels = np.random.default_rng(4).integers(0, 256, (24, 48, 3), dtype=np.uint8)
+    trial = extend(pixels, 8)
+    trial[-8:, -8:] = 0  # unused final chart
+    assert min(score(pixels, trial, 8, 17)) > 100
+    trial[4, 4] ^= 255  # bilinear tap on the outer diagonal
+    assert max(score(pixels, trial, 8, 17)) < 100
+    with pytest.raises(ValueError, match="photo cells"):
+        score(pixels, pixels, 8, 19)
+
+
+def test_search_keeps_both_photo_quality_floors():
+    from meshsplat._photo_search import score
+
+    Image.init()
+    if "AVIF" not in Image.SAVE:
+        pytest.skip("Requires an AVIF encoder")
+    image = np.random.default_rng(7).integers(0, 256, (230, 240), dtype=np.uint8)
+    buf = BytesIO()
+    Image.fromarray(image).convert("RGB").save(buf, "WEBP", lossless=True)
+    raw = buf.getvalue()
+    spec = dict(width=240, height=230, resolution=8, bytes=len(raw), sha256=sha256(raw).hexdigest())
+
+    def unpad(data, extra):
+        fields = dict(spec, **extra, bytes=len(data), sha256=sha256(data).hexdigest())
+        cells = np.asarray(decode_photo(data, fields)).reshape(23, 10, 24, 10, 3)
+        return cells[:, 1:-1, :, 1:-1].reshape(184, 192, 3)
+
+    reference = unpad(raw, {})
+    normal, metadata, _ = _encode_photo(raw, spec, 545, 20)
+    trial, fields, measured = _encode_photo(raw, spec, 545, 20, speeds=(8, 7))
+    assert len(trial) <= len(normal) < len(raw)
+    a = score(reference, unpad(normal, metadata), 8, 545)
+    b = score(reference, unpad(trial, fields), 8, 545)
+    assert measured == b[0] and b[0] >= a[0] and b[1] >= a[1]
+
+
 def test_progress_is_lazy_and_corrupt_child_can_be_retried(asset):
     base, index, body = asset
     calls = []

@@ -88,7 +88,15 @@ if (mvdWire > 0. || mvdDisplaced > 0. || mvdArea > 0.) {
   vec4 ink = mvdTrace(mvdWireBary, mvdMarked & 7u);
   if (mvdWirePhase < 1.) {
     vec4 oldInk = mvdTrace(mvdParentWire, mvdMarked >> 3u);
-    ink = mix(oldInk,ink,mvdWirePhase);
+    // Retained edges stay solid. A new edge grows from both endpoints
+    // along the moving surface. Never draw a second translucent mesh.
+    float corner = max(mvdWireBary.x,max(mvdWireBary.y,mvdWireBary.z));
+    float reach = 2.*(1.-corner);
+    float aa = max(fwidth(reach),1.e-6);
+    float reveal = mvdWirePhase<=0. ? 0. :
+      smoothstep(reach-aa,reach+aa,mvdWirePhase);
+    ink.x = max(oldInk.x,ink.x*reveal);
+    ink.yzw = mix(oldInk.yzw,ink.yzw,mvdWirePhase);
   }
   if (mvdArea > 0.) {
     vec3 scale = mix(vec3(.68,.13,.12),vec3(.72,.43,.09),smoothstep(0.,2.,ink.w));
@@ -164,7 +172,7 @@ export function installBaseWire(material,style={}) {
     Object.assign(shader.uniforms,uniforms);
     wireShader(shader,false);
   };
-  material.customProgramCacheKey=()=>key+'|mvd-wire-3';
+  material.customProgramCacheKey=()=>key+'|mvd-wire-4';
   material.needsUpdate=true;
   installed.set(material,uniforms);
   return uniforms;
@@ -350,4 +358,15 @@ export function createGpuPatch(THREE,data,{page,level,texture,fallback,style={}}
   }
   return {mesh,uniforms,setMaps,dispose,bytes,triangles,
     sourceTriangles:info.sourceTriangles,omittedEdges:info.omittedEdges};
+}
+
+/** Copy just the canonical index buffer for a parent-derived correction.
+ * Use a new buffer so a worker transfer never detaches the drawable. */
+export function canonicalIndices(gpu) {
+  const {triangles:n,sourceTriangles}=gpu, pull=gpu.uniforms.mvdRecords.value.image.data;
+  if (n!==sourceTriangles || !(pull instanceof Uint32Array) || pull.length<4*n)
+    throw new Error('A complete canonical parent is required');
+  const out=new Uint32Array(3*n);
+  for(let i=0;i<n;i++)for(let j=0;j<3;j++)out[3*i+j]=pull[4*i+j]&0x3ffff;
+  return out;
 }

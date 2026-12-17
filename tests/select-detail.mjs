@@ -31,6 +31,19 @@ for(const target of [2,1.5,1.75,1,.5,.25,0,2]){
 for(const target of [-.1,NaN,Infinity,2.01])assert.throws(()=>scrub.advance(2,2,5,target),RangeError);
 assert.equal(new MeshTransition(0).advance(2,1,0,1.75).level,1);
 
+// Crossing a rung takes one rendered endpoint even on an uneven clock.
+for (const direction of [1,-1]) {
+  const c=new MeshTransition(197);
+  c.position=1-direction*.071;
+  assert.deepEqual(c.advance(1+direction,2,39),{level:1,amount:1,active:true});
+  assert.equal(c.position,1);
+  const moving=c.advance(1+direction,2,19);
+  assert.equal(moving.level,direction===1?2:1);
+  assert.ok(moving.amount>0 && moving.amount<1);
+  const hold=c.advance(1-direction,2,0);
+  assert.deepEqual(hold,moving);
+}
+
 // A photo can lose its budget while geometry stays visible. Rebind both
 // draws before disposing the old texture, even on a rapid reversal.
 for (const shared of [true,false]) {

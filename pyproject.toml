@@ -43,6 +43,8 @@ meshsplat-photos = "meshsplat.photos:main"
 meshsplat-relight = "meshsplat.relight:main"
 meshsplat-occlusion = "meshsplat.occlusion:main"
 meshsplat-webmesh = "meshsplat.webmesh:main"
+meshsplat-compact = "meshsplat.compact:main"
+meshsplat-hierarchy = "meshsplat.hierarchy:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

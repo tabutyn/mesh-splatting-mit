@@ -1,7 +1,8 @@
 # Progressive delivery
 
 The viewer can display a small preview while downloading the full base.
-The full base is one [MVM1 or MVM2](baking.md#compact-browser-delivery) object.
+The full base can be an [MVM1 or MVM2](baking.md#compact-browser-delivery)
+object or an [MVM3](hierarchy.md) object with optional parent dependencies.
 After that, request only visible [MVD1](lod.md) patches and, separately,
 the [photo tiles](photos.md) that improve their appearance.
 
@@ -36,11 +37,14 @@ Publish the result of `stream_index` atomically with the base it describes.
 1. The first segment covers the eight-byte prefix and JSON header. Verify
    its hash before parsing the sizes. Check page dimensions, cumulative
    counts, total bytes and device limits before allocating.
-2. The second segment is one gzip member. Verify its hash, inflate with a
+2. For MVM3, authenticate the second segment's block directory and decode
+   each block as it arrives. A dependent stream requires the verified
+   parent basis. See [the hierarchy example](hierarchy.md#decode-and-morph).
+   For MVM1 and MVM2 the second segment is one gzip member. Verify its hash, inflate with a
    strict output limit of `6 * vertices + 12 * triangles` bytes, and check
    the index range. For MVM2, reverse the [block predictor](baking.md#mvm2-byte-layout)
    before checking indices. Later image segments can still be in transit.
-3. Each remaining segment covers one WebP page. Verify its hash and
+3. Each remaining segment covers one WebP or compact AVIF page. Verify its hash and
    dimensions, upload the texture and release its decoded pixels.
 4. Require exact end of stream. On cancellation, a hash error or unexpected
    EOF, release all incomplete resources. Keep the previous mesh visible
@@ -207,6 +211,14 @@ meshsplat-detail-stream runs/scene.mvm runs/stream/manifest.json --out runs/pack
 meshsplat-lod verify runs/scene.mvm runs/packed/manifest.json
 meshsplat-photos verify runs/packed/manifest.json
 ```
+
+Add `--search-speeds 6 4 3 2` to the packing command to spend more
+offline time reducing fine photos. Each trial starts from the original
+WebP source and decodes both AVIF bands. A replacement must reduce
+the total bytes and meet or exceed both the first accepted encode's
+overall PSNR and its first-percentile chart score. The test covers
+live taps including the bilinear diagonal apron. It skips unused cells.
+The first band stays independently verifiable.
 
 Publish the packed manifest and its bundles together. Update the trusted
 manifest size and digest. Build any [MVD2 edits](edits.md) against this

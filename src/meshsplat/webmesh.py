@@ -13,7 +13,7 @@ import numpy as np
 from PIL import Image
 
 from .bake_export import Surface
-from .predict import BLOCK, CODING, encode_block
+from .predict import BLOCK, CODING, encode_block, validate_coding
 
 
 def _charts(surface, limit):
@@ -55,8 +55,8 @@ def stream_index(path):
     parts = []
     with path.open("rb") as stream:
         prefix = stream.read(8)
-        if len(prefix) != 8 or prefix[:4] not in (b"MVM1", b"MVM2"):
-            raise ValueError("Invalid MVM1 or MVM2 file")
+        if len(prefix) != 8 or prefix[:4] not in (b"MVM1", b"MVM2", b"MVM3"):
+            raise ValueError("Invalid MVM base file")
         length, = struct.unpack_from("<I", prefix, 4)
         if not 0 < length <= 4 << 20 or length+8 > size:
             raise ValueError("Invalid base header length")
@@ -65,14 +65,25 @@ def stream_index(path):
         if (not isinstance(obj, dict) or not isinstance(obj.get("pages"), list)
                 or not obj["pages"] or not all(isinstance(p, dict) for p in obj["pages"])):
             raise ValueError("Invalid texture page list")
-        if (prefix[:4] == b"MVM2" and obj.get("geometryCoding") != CODING
-                or prefix[:4] == b"MVM1" and "geometryCoding" in obj):
-            raise ValueError("Unsupported base geometry coding")
+        validate_coding(prefix[:4], obj)
         lengths = [8+length, obj.get("geometryBytes"), *(p.get("bytes") for p in obj["pages"])]
         if any(type(n) is not int or n <= 0 for n in lengths) or sum(lengths) != size:
             raise ValueError("Base segments disagree with file length")
         stream.seek(0)
-        for n in lengths:
+        for i, n in enumerate(lengths):
+            if i == 1 and prefix[:4] == b"MVM3":
+                from .valence import segments
+                nv, nf = obj.get("vertices"), obj.get("triangles")
+                if (not all(type(x) is int and x > 0 for x in (nv, nf))
+                        or max(n, 6*nv + 12*nf) > 512 << 20):
+                    raise ValueError("Invalid geometry size")
+                data = stream.read(n)
+                chunks = [dict(bytes=len(b), sha256=hashlib.sha256(b).hexdigest())
+                          for b in segments(data, nv, nf)]
+                parts.append(dict(bytes=n, sha256=hashlib.sha256(data).hexdigest(), blocks=chunks))
+                digest.update(data)
+                del data
+                continue
             checksum = hashlib.sha256()
             remaining = n
             while remaining:

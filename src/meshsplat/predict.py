@@ -8,6 +8,26 @@ import numpy as np
 
 BLOCK = 65536
 CODING = "predict-v1"
+VALENCE = "valence-v1"
+CHARTS = "avif-charts-v1"
+
+
+def validate_coding(magic, header):
+    """Match version, predictor and optional chart codecs before decoding."""
+    if not isinstance(header, dict) or magic not in (b"MVM1", b"MVM2", b"MVM3"):
+        raise ValueError("Unsupported base mesh format")
+    if (("inheritance" in header and magic != b"MVM3")
+            or (magic == b"MVM1" and "geometryCoding" in header)
+            or (magic == b"MVM2" and header.get("geometryCoding") != CODING)
+            or (magic == b"MVM3" and header.get("geometryCoding") != VALENCE)):
+        raise ValueError("Unsupported base geometry coding")
+    pages = header.get("pages")
+    if not isinstance(pages, list) or not pages:
+        raise ValueError("Expected base texture pages")
+    for page in pages:
+        if (not isinstance(page, dict) or "compactCharts" in page
+                or "codec" in page and (magic != b"MVM3" or page["codec"] != CHARTS)):
+            raise ValueError("Invalid base page codec")
 
 
 def encode_block(rows):

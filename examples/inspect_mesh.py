@@ -7,13 +7,14 @@ import json
 from pathlib import Path
 import re
 import secrets
+import struct
 
 from meshsplat.webmesh import stream_index
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def resources(base, manifest, three, light=None, edits=None):
+def resources(base, manifest, three, light=None, edits=None, *, parent_mesh=None, links=None):
     """Expose only selected files, never a project or dataset directory."""
     if manifest.stat().st_size > 32 << 20:
         raise ValueError("Manifest exceeds 32 MiB")
@@ -33,6 +34,26 @@ def resources(base, manifest, three, light=None, edits=None):
     }
     for path in (ROOT/"web").glob("*.mjs"):
         paths[path.name] = path
+    # Only expose explicitly selected files. Never publish a local path
+    # merely because an input header references it.
+    with base.open("rb") as f:
+        header = json.loads(f.read(transfer["segments"][0]["bytes"])[8:])
+    if "inheritance" in header or parent_mesh is not None or links is not None:
+        if parent_mesh is None or links is None or "inheritance" not in header:
+            raise ValueError("A dependent base requires both --parent and --links")
+        from meshsplat.ancestry import vertex_basis
+
+        info, _, forest = vertex_basis(header, parent_mesh, links, 512 << 20)
+        if info != header["inheritance"]:
+            raise ValueError("Choose the parent and links for this exact base")
+        n, f, p, t = struct.unpack_from("<IIII", forest, 4)
+        config["hierarchy"] = dict(
+            child=dict(vertices=n, triangles=f, sha256=transfer["sha256"]),
+            parent=dict(vertices=p, triangles=t, sha256=info["parentSha256"]),
+            stream=stream_index(parent_mesh),
+            links=dict(format="MVH1", childSha256=transfer["sha256"], parentSha256=info["parentSha256"],
+                       parentGeometrySha256=forest[24:56].hex(), sha256=info["linksSha256"], bytes=len(forest)))
+        paths.update({"parent.mvm": parent_mesh, "ancestry.bin": forest})
     parent = manifest.resolve().parent
     for bundle in index["bundles"]:
         name = bundle["url"]
@@ -150,10 +171,14 @@ def main():
     parser.add_argument("manifest", type=Path)
     parser.add_argument("--light", type=Path, help="Optional .mvl with adjacent .mvl.json")
     parser.add_argument("--edits", type=Path, help="Optional MVD2 manifest or paged index for this MVD1 package")
+    parser.add_argument("--parent", type=Path, help="Overview used by the dependent MVM3 base")
+    parser.add_argument("--links", type=Path, help="MVH1 links from the overview to the base")
     parser.add_argument("--three", type=Path, required=True, help="Three.js r180 build directory")
     parser.add_argument("--port", type=int, default=0)
     args = parser.parse_args()
-    with serve(resources(args.base, args.manifest, args.three, args.light, args.edits), args.port) as server:
+    files = resources(args.base, args.manifest, args.three, args.light, args.edits,
+                      parent_mesh=args.parent, links=args.links)
+    with serve(files, args.port) as server:
         print("Open", server.url, flush=True)
         try:
             server.serve_forever()

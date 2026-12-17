@@ -135,12 +135,13 @@ def _subset(batch, ids):
                      batch.uv[ids], batch.colors[selected], batch.confidence[ids])
 
 
-def _ranges(groups, parent_faces, method, progressive, limit):
+def _ranges(groups, parent_faces, method, progressive, limit, parent_indices=None):
     # Keep connectivity changes atomic. Never expose half a replacement.
     batch = combine(groups)
     coarse, fine = split_precision(batch) if progressive else (batch, b"")
     fine = _sparse_precision(batch, coarse, fine)
-    data = encode_batch(coarse, parent_faces=parent_faces, method=method)
+    data = encode_batch(coarse, parent_faces=parent_faces, method=method,
+                        parent_indices=parent_indices)
     if max(len(data), len(fine)) <= limit:
         yield batch, data, fine
     elif len(groups) == 1 and not len(batch.remove) and len(batch.faces) > 1:
@@ -149,11 +150,11 @@ def _ranges(groups, parent_faces, method, progressive, limit):
     else:
         _check(len(groups) > 1, "one atomic edit exceeds range budget")
         mid = len(groups)//2
-        yield from _ranges(groups[:mid], parent_faces, method, progressive, limit)
-        yield from _ranges(groups[mid:], parent_faces, method, progressive, limit)
+        yield from _ranges(groups[:mid], parent_faces, method, progressive, limit, parent_indices)
+        yield from _ranges(groups[mid:], parent_faces, method, progressive, limit, parent_indices)
 
 
-def _pack(groups, count, method, progressive, limit):
+def _pack(groups, count, method, progressive, limit, parent_indices=None):
     pending, cost = [], 0
     for batch in groups:
         if len(batch.faces) and not batch.confidence.any() and np.array_equal(batch.remove, batch.sources):
@@ -161,7 +162,7 @@ def _pack(groups, count, method, progressive, limit):
             if pending:
                 yield from _ranges(pending, count, method, progressive, limit)
                 pending, cost = [], 0
-            yield from _ranges([batch], count, method, progressive, limit)
+            yield from _ranges([batch], count, method, progressive, limit, parent_indices)
             continue
         # Pure cuts have a procedural collapse instead of an inserted draw.
         size = 3*len(batch.remove) + 25*len(batch.anchors) + 26*len(batch.faces)
@@ -175,7 +176,7 @@ def _pack(groups, count, method, progressive, limit):
 
 
 def write_edits(reader, directory, tiles, *, step=.002, progressive=True, method="auto",
-                range_limit=MAX_RANGE, bundle_limit=96_000_000):
+                range_limit=MAX_RANGE, bundle_limit=96_000_000, inherit=False):
     """Write sorted (tile_id, iterable of fine EditBatch) pairs, one tile at a time."""
     _check(_positive(step) and step <= .25 and _int(range_limit, 64, MAX_RANGE)
            and _int(bundle_limit, range_limit, 100_000_000), "invalid scale or range budget")
@@ -219,7 +220,8 @@ def write_edits(reader, directory, tiles, *, step=.002, progressive=True, method
             count = level["triangles"]
             claimed = np.zeros(count, bool)
             records = []
-            for batch, data, fine in _pack(groups, count, method, progressive, range_limit):
+            parent = reader.decode(tile_id, charts=False).faces if inherit else None
+            for batch, data, fine in _pack(groups, count, method, progressive, range_limit, parent):
                 _check(not claimed[batch.remove].any(), "duplicate removal")
                 claimed[batch.remove] = True
                 record = append(data)
@@ -337,7 +339,7 @@ class EditReader:
         _check(len(data) == record["bytes"] and _digest(data) == record["sha256"], "digest mismatch")
         return data
 
-    def batches(self, tile_id, *, precision=True):
+    def batches(self, tile_id, *, precision=True, _parent=None):
         """Yield atomic (batch, step) pairs, stopping IO when the caller stops."""
         _check(_int(tile_id, 0, len(self.reader.tiles)-1), "unknown tile")
         t = self.tiles.get(tile_id)
@@ -345,7 +347,10 @@ class EditReader:
             return
         claims = np.zeros(t["parentFaces"], bool)
         for record in t["batches"]:
-            batch = decode_batch(self.read(record), parent_faces=t["parentFaces"])
+            data = self.read(record)
+            if data[6:8] == b"\x03\0" and _parent is None:
+                _parent = self.reader.decode(tile_id, charts=False).faces
+            batch = decode_batch(data, parent_faces=t["parentFaces"], parent_indices=_parent)
             _check((len(batch.remove), len(batch.anchors), len(batch.faces)) ==
                    (record["remove"], record["vertices"], record["faces"])
                    and not claims[batch.remove].any(), "conflicting edits")
@@ -357,7 +362,8 @@ class EditReader:
                 yield batch, self.manifest["step"]
 
     def decode(self, tile_id, *, precision=True):
-        return apply_edits(self.reader.decode(tile_id), self.batches(tile_id, precision=precision))
+        parent = self.reader.decode(tile_id)
+        return apply_edits(parent, self.batches(tile_id, precision=precision, _parent=parent.faces))
 
     def verify(self):
         bundles = self.manifest["bundles"]
@@ -366,7 +372,7 @@ class EditReader:
         removed = added = count = 0
         for tile_id in self.tiles:
             parent = self.reader.decode(tile_id)
-            for batch, step in self.batches(tile_id):
+            for batch, step in self.batches(tile_id, _parent=parent.faces):
                 apply_edits(parent, [(batch, step)])
                 count += 1
                 removed += len(batch.remove)

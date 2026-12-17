@@ -36,7 +36,7 @@ export function overviewPage(model,group,geometry=false){
           pixels[p]=pixels[p-4];pixels[p+1]=pixels[p-3];pixels[p+2]=pixels[p-2];
         }else{
           for(let j=0;j<3;j++)pixels[p+j]=85*((3-x-y)*coefficients[a+j]+
-            x*coefficients[b+j]+y*coefficients[c+j])+factor*residual[tap++];
+            x*coefficients[b+j]+y*coefficients[c+j])+(residual?factor*residual[tap++]:0);
         }
         pixels[p+3]=255;
       }

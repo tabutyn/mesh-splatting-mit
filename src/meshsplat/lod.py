@@ -1,4 +1,4 @@
-"""Spatially tile a quantized MVM1 or MVM2 mesh and stream optional midpoint detail."""
+"""Spatially tile a quantized MVM mesh and stream optional midpoint detail."""
 
 from dataclasses import dataclass
 import hashlib
@@ -10,7 +10,7 @@ import zlib
 
 import numpy as np
 
-from .predict import CODING, decode_geometry
+from .predict import CHARTS, decode_geometry, validate_coding
 
 # Geometry is loaded once. The much larger image atlas is hashed in blocks.
 _HEADER_LIMIT = 4 << 20
@@ -52,8 +52,8 @@ class Tile:
     locked: bool = False
 
 
-def read_base(path, *, max_geometry_bytes=512 << 20):
-    """Validate an MVM1 or MVM2 package and decode it in location meters."""
+def _read_encoded(path, *, max_geometry_bytes=512 << 20, _standalone=False):
+    """Validate the package and retain the exact quantized position words."""
     path = Path(path)
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -65,14 +65,14 @@ def read_base(path, *, max_geometry_bytes=512 << 20):
             return block
 
         magic, length = struct.unpack("<4sI", take(8))
-        if magic not in (b"MVM1", b"MVM2") or not 1 <= length <= _HEADER_LIMIT:
-            raise ValueError("Expected an MVM1 or MVM2 header")
+        if magic not in (b"MVM1", b"MVM2", b"MVM3") or not 1 <= length <= _HEADER_LIMIT:
+            raise ValueError("Expected an MVM1, MVM2 or MVM3 header")
         header = json.loads(take(length))
         if not isinstance(header, dict):
             raise ValueError("Expected a base header object")
-        if (magic == b"MVM2" and header.get("geometryCoding") != CODING
-                or magic == b"MVM1" and "geometryCoding" in header):
-            raise ValueError("Unsupported base geometry coding")
+        validate_coding(magic, header)
+        if _standalone and "inheritance" in header:
+            raise ValueError("Expected a standalone parent mesh")
         nv, nf, size = (header.get(k) for k in ("vertices", "triangles", "geometryBytes"))
         if not all(_int(val, 1) for val in (nv, nf, size)):
             raise ValueError("Invalid base counts")
@@ -94,37 +94,57 @@ def read_base(path, *, max_geometry_bytes=512 << 20):
                     _int(page.get(k), 1) for k in ("width", "height", "triangles", "bytes")):
                 raise ValueError("Invalid base page")
             w, h = page["width"], page["height"]
-            if (page.get("resolution") != 4 or w % 6 or h % 6 or max(w, h) > 16383
-                    or page["triangles"] > w * h // 36 or page["bytes"] < 12):
+            pitch = 4 if page.get("codec") == CHARTS else 6
+            if (page.get("resolution") != 4 or w % pitch or h % pitch or max(w, h) > 16383
+                    or page["triangles"] > w * h // pitch**2 or page["bytes"] < 12):
                 raise ValueError("Inconsistent base chart layout")
             starts.append(count)
             count += page["triangles"]
             payload += page["bytes"]
         if count != nf or stream.tell() + size + payload != path.stat().st_size:
             raise ValueError("Base page totals do not match the file")
-        raw = _gunzip(take(size), expected)
+        raw = take(size) if magic == b"MVM3" else _gunzip(take(size), expected)
         for page in pages:
             start = take(12)
-            if start[:4] != b"RIFF" or start[8:] != b"WEBP":
+            if page.get("codec") == CHARTS:
+                if start[4:] != b"ftypavif" or not 16 <= int.from_bytes(start[:4], "big") <= page["bytes"]:
+                    raise ValueError("Expected a base AVIF payload")
+            elif start[:4] != b"RIFF" or start[8:] != b"WEBP":
                 raise ValueError("Expected a base WebP payload")
             remaining = page["bytes"] - 12
             while remaining:
                 remaining -= len(take(min(remaining, 1 << 20)))
 
-    if magic == b"MVM2":
+    if magic == b"MVM3":
+        from .valence import decode_geometry as decode_valence
+        basis = None
+        if "inheritance" in header:
+            from .ancestry import decode_links, load_basis
+            basis, links = load_basis(path, header, max_geometry_bytes)
+        q, faces = decode_valence(raw, nv, nf, max_geometry_bytes=max_geometry_bytes, basis=basis)
+        del raw
+        if basis is not None:
+            decode_links(links, q, faces)
+    elif magic == b"MVM2":
         q, faces = decode_geometry(raw, nv, nf)
         del raw
     else:
         # An odd number of vertices leaves the index buffer unaligned.
         q = np.frombuffer(raw, "<u2", 3 * nv).reshape(-1, 3)
         faces = np.frombuffer(raw, "<u4", 3 * nf, 6 * nv).reshape(-1, 3)
-    with np.errstate(over="ignore", invalid="ignore"):
-        xyz = q * extent / 65535.0 + lo
-    if not np.isfinite(xyz).all():
-        raise ValueError("Nonfinite decoded positions")
     if faces.max() >= nv or any(np.any(faces[:, i] == faces[:, i - 1]) for i in range(3)):
         raise ValueError("Invalid base triangle indices")
-    return Base(xyz, faces, pages, np.asarray(starts, np.int64), digest.hexdigest())
+    return header, q, faces, np.asarray(starts, np.int64), digest.hexdigest()
+
+
+def read_base(path, *, max_geometry_bytes=512 << 20):
+    """Validate an MVM1, MVM2 or MVM3 package and decode it in location meters."""
+    header, q, faces, starts, digest = _read_encoded(path, max_geometry_bytes=max_geometry_bytes)
+    with np.errstate(over="ignore", invalid="ignore"):
+        xyz = q * np.asarray(header["extent"], float) / 65535.0 + np.asarray(header["min"], float)
+    if not np.isfinite(xyz).all():
+        raise ValueError("Nonfinite decoded positions")
+    return Base(xyz, faces, header["pages"], starts, digest)
 
 
 def _partition(centers, target, gap):
@@ -286,12 +306,13 @@ def _unpack_indices(data, n, start, page_size, *, runs=False):
 
 
 class _Bundles:
-    """Append only complete gzip members. No range crosses a file boundary."""
+    """Append only complete independent ranges. No range crosses a file boundary."""
 
-    def __init__(self, directory, limit, level):
+    def __init__(self, directory, limit, level, edge_range=False):
         self.directory = directory
         self.limit = limit
         self.level = level
+        self.edge_range = edge_range
         self.files = []
         self.stream = None
 
@@ -327,6 +348,14 @@ class _Bundles:
                 score = len(compressed) + overhead + label
                 if score < best:
                     best, raw, data, coding = score, block, compressed, {**options, **mode}
+            if self.edge_range:
+                from ._edge_range import encode as encode_edges
+                block = prefix + streams[0][0]
+                candidate = encode_edges(block)
+                score = len(candidate) + overhead + len(',"coding":"range"')
+                if score < best:
+                    best, raw, data = score, block, candidate
+                    coding = {**options, "coding": "range"}
         if len(data) > self.limit:
             raise ValueError("Bundle limit is smaller than one geometry chunk")
         if self.stream is None or self.stream.tell() + len(data) > self.limit:
@@ -389,7 +418,7 @@ def _encode_tile(base, tile, provider, bundles, precision):
 
 
 def encode(base, output, provider, *, target=4096, precision=0.002, bundle_limit=96_000_000,
-           progress=None):
+           progress=None, edge_range=False):
     """Encode two measured levels in bounded, independently readable byte ranges.
 
     provider(level, endpoints, normals, ids=local_edge_ids) returns signed
@@ -406,7 +435,7 @@ def encode(base, output, provider, *, target=4096, precision=0.002, bundle_limit
         raise ValueError("Use a new or empty output directory for geometry")
     # Adjacent ranges at the same level can be fetched together without
     # downloading unwanted children. We still visit each base patch only once.
-    bundles = [_Bundles(directory, bundle_limit, level) for level in (1, 2)]
+    bundles = [_Bundles(directory, bundle_limit, level, edge_range) for level in (1, 2)]
     tiles = []
     try:
         for tile in iter_tiles(base, target):
@@ -509,13 +538,13 @@ class Reader:
                         or not _int(record.get("bytes"), 1, 8 * tile["baseTriangles"] + 1024)
                         or not _positive(record.get("step")) or not _sha(record.get("sha256"))):
                     raise ValueError("Invalid geometry chunk metadata")
-                minimum = 0 if level < len(levels) and record.get("coding", "dense") == "dense" else 1
+                minimum = 0 if level < len(levels) and record.get("coding") != "gaps" else 1
                 if (not _int(record.get("movedEdges"), minimum, record["edges"])
                         or not _int(record.get("observedEdges"), record["movedEdges"], record["edges"])
                         or not _int(record.get("guardedEdges"), 0,
                                     record["observedEdges"] - record["movedEdges"])):
                     raise ValueError("Invalid displacement count")
-                if record.get("coding", "dense") not in ("dense", "gaps"):
+                if record.get("coding", "dense") not in ("dense", "gaps", "range"):
                     raise ValueError("Unknown displacement coding")
                 if "indices" in record and (record["indices"] != "runs" or level != 1):
                     raise ValueError("Unknown page index coding")
@@ -578,7 +607,11 @@ class Reader:
         data = bytes(data)
         if hashlib.sha256(data).hexdigest() != entry["sha256"]:
             raise ValueError("Geometry range hash mismatch")
-        raw = _gunzip(data, entry["rawBytes"])
+        if entry.get("coding") == "range":
+            from ._edge_range import decode as decode_edges
+            raw = decode_edges(data, entry["rawBytes"])
+        else:
+            raw = _gunzip(data, entry["rawBytes"])
         magic, step, index, count, residuals, length = _CHUNK.unpack_from(raw)
         min_bytes = 2 if "indices" in entry else count
         if ((magic, step, index, count, residuals) != (
@@ -723,7 +756,7 @@ def main(argv=None):
     verify = modes.add_parser("verify", help="Rebuild all patches and verify bundle hashes")
     enhance = modes.add_parser("enhance", help="Compile optional measured topology over existing L2")
     for mode in (partition, build, verify, enhance):
-        mode.add_argument("base", type=Path, help="MVM1 or MVM2 full-resolution base")
+        mode.add_argument("base", type=Path, help="MVM1, MVM2 or MVM3 full-resolution base")
     for mode in (partition, build):
         mode.add_argument("--target", type=int, default=4096, help="Maximum base triangles per patch")
         mode.add_argument("--out", type=Path, required=True)
@@ -753,6 +786,8 @@ def main(argv=None):
     build.add_argument("--fallback-image-size", type=int,
                        help="Maximum long side of the fallback photos in pixels")
     build.add_argument("--bundle-bytes", type=int, default=96_000_000)
+    build.add_argument("--edge-range", action="store_true",
+                       help="Also try independent adaptive binary coding for edge displacements")
     verify.add_argument("manifest", type=Path)
     verify.add_argument("--edits", type=Path, help="Also verify an MVD2 manifest")
     enhance.add_argument("manifest", type=Path, help="Final MVD1 index, including photo metadata")
@@ -857,6 +892,7 @@ def main(argv=None):
                                         camera_budget=args.camera_mib << 20) as provider:
                 manifest = encode(base, args.out, provider, target=args.target,
                                   bundle_limit=args.bundle_bytes, precision=args.precision,
+                                  edge_range=args.edge_range,
                                   progress=progress)
                 result = dict(summarize(manifest), observations=provider.stats())
         result["seconds"] = time.perf_counter() - start

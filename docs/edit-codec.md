@@ -68,7 +68,7 @@ impose a smaller limit on each independent range.
 | 0 | 4 bytes | ASCII MVD2 |
 | 4 | uint8 | Revision 1 |
 | 5 | uint8 | 0 for gzip, 1 for rANS |
-| 6 | uint16 | Prediction mode 0 for UV planes, 1 for simplex UVs, 2 for same-face corrections |
+| 6 | uint16 | Prediction mode 0 for UV planes, 1 for simplex UVs, 2 for same-face corrections, 3 for inherited connectivity |
 | 8 | uint32 | Parent face count P, 1 through 1,048,576 |
 | 12 | uint32 | R, at most P |
 | 16 | uint32 | N, at most 262,144 |
@@ -174,6 +174,23 @@ decoding. The caller still verifies the parent digest before use.
 `inspect_batch` reports `uvCoding="identity"` for this mode. All other
 edits retain one of the general encodings. Mixing a correction with a
 material-changing edit in one atomic batch prevents this optimization.
+
+### Inherited connectivity
+
+Mode 3 encodes same-face corrections against the exact parent L2
+triangle indices. It requires gzip and a nonempty replacement.
+Renumber the selected parent faces in first-use order to recover the
+local index array. The stream carries a CRC of this parent topology.
+It omits the triangle array and stores an activity mask over vertices.
+For each group of up to 512 active vertices, each coordinate uses only
+the bit planes required by its largest zigzag value. Padding must be zero.
+Separate precision ranges still apply after decoding the coarse batch.
+
+Pass the canonical L2 indices as `parent_indices` to the Python batch API.
+The package reader supplies these from its bound parent. The encoder
+compares complete payload lengths against the ordinary modes when
+the correction can be represented exactly. General topology changes
+continue to use explicit connectivity.
 
 ## Entropy coding
 

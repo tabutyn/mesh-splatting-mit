@@ -88,6 +88,10 @@ Set explicit byte and residency limits when integrating a production viewer.
 - **LOD position** limits the target without fetching a second copy of
   a resident patch. Stop at 0 to see the base, 1 to see the first level,
   or 1.5 to see the second level halfway through its displacement.
+  For a [dependent base](hierarchy.md), pass
+  `--parent runs/parent.mvm --links runs/ancestry.bin` to the inspector.
+  The slider then extends down to −1 for overview geometry. The inspector
+  keeps the child texture during this morph so you can isolate movement.
   Return to 2 for automatic selection. A distant or unmeasured patch
   can remain coarse at any setting. The slider controls geometry. Both
   child levels use the best photo selected for the current camera, even

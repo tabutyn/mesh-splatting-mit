@@ -30,7 +30,8 @@ def test_webgl_vertex_pulling(tmp_path):
         "/three.core.js": Path(three)/"three.core.js",
     }
     for name in ("multiview-gpu", "multiview-gpu-data", "multiview-lighting", "multiview-refinement-codec",
-                 "multiview-transition", "multiview-visibility", "multiview-edit-view"):
+                 "multiview-transition", "multiview-visibility", "multiview-edit-view",
+                 "edge-range", "ancestry", "valence", "multiview-upload"):
         files[f"/{name}.mjs"] = web/f"{name}.mjs"
     page = b'<!doctype html><body>Starting<script type="module" src="/test.mjs"></script>'
 

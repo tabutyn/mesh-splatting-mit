@@ -262,6 +262,27 @@ def test_run_indices_enforce_lengths_canonical_order_and_page_bounds():
         _pack_indices(np.array([8, 9, 9]), 8, runs=True)
 
 
+def test_adaptive_displacements_preserve_measured_geometry(tmp_path):
+    base = _surface(tmp_path / "base.mvm", n=32)
+    rng = np.random.default_rng(11)
+
+    def provider(level, endpoints, normals, *, ids):
+        return rng.normal(scale=.009, size=len(ids)), rng.random(len(ids)) < .16
+
+    def write(directory, adaptive):
+        rng.bit_generator.state = np.random.default_rng(11).bit_generator.state
+        package = encode(base, directory, provider, target=2048, precision=.0002, edge_range=adaptive)
+        reader = Reader(base, directory / "manifest.json")
+        assert reader.verify()
+        return package, reader.decode(0)
+
+    _, expected = write(tmp_path / "original", False)
+    package, actual = write(tmp_path / "adaptive", True)
+    assert any(r.get("coding") == "range" for t in package["tiles"] for r in t["levels"])
+    for name in ("vertices", "faces", "face_ids"):
+        np.testing.assert_array_equal(getattr(expected, name), getattr(actual, name))
+
+
 def test_run_indices_mix_with_sparse_and_dense_displacements(tmp_path):
     # The face order interleaves unequal strips in two spatial patches.
     n = 48

@@ -55,7 +55,35 @@ async function* ranges(url,desc,reload){
   }
 }
 
-async function decode({desc,lod,url,reload}){
+async function preview({desc,lod,url,baseUrl,reload,retainBasis}){
+  const {previewPages,validatePreview}=await import('./preview.mjs');
+  validatePreview(desc,lod);
+  const controller=new AbortController();
+  async function open(href){
+    if(new URL(href).origin!==self.location.origin)throw Error('MVP1: foreign source');
+    const r=await fetch(href,{signal:controller.signal,cache:reload?'reload':'default',
+      priority:'high',redirect:'error'});
+    if(r.status!==200 || !r.body)throw Error('MVP1: unavailable source');
+    return r.body;
+  }
+  try{
+    const [body,palette]=await Promise.all([open(baseUrl),open(url)]);
+    for await(const item of previewPages(body,palette,desc,lod,{signal:controller.signal,retainBasis})){
+      const transfer=[];
+      if(item.source)transfer.push(item.source);
+      if(item.page){
+        if(!credits)await new Promise(resolve=>{wake=resolve;});
+        credits--;
+        transfer.push(item.page.pixels.buffer);
+        if(item.pass==='base')transfer.push(item.page.xyz.buffer,item.page.uv.buffer);
+      }
+      self.postMessage(item,transfer);
+    }
+  }finally{controller.abort();}
+}
+
+async function decode({desc,lod,url,reload,baseUrl,retainBasis}){
+  if(desc?.format==='MVP1')return preview({desc,lod,url,reload,baseUrl,retainBasis});
   validateOverview(desc,lod);
   if(new URL(url).origin!==self.location.origin)throw Error('MSP1: foreign overview');
   let model;

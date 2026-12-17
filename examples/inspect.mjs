@@ -1,8 +1,9 @@
 // Local example. The host serves an allowlist under one random loopback URL.
 import * as THREE from './three.module.js';
 import {readBase, readIndex, openDetail} from './stream.mjs';
+import {prepareBasis, expandParent, installParentMorph} from './ancestry.mjs';
 import {selectDetail} from './select.mjs';
-import {supportsGpuPatches, createGpuPatch, installBaseWire} from './multiview-gpu.mjs';
+import {supportsGpuPatches, createGpuPatch, installBaseWire, canonicalIndices} from './multiview-gpu.mjs';
 import {MeshTransition, PatchPhotos} from './multiview-transition.mjs';
 import {lightPage, fetchLightField} from './multiview-light-field.mjs';
 import {createLighting, installLighting, lightProfile} from './multiview-lighting.mjs';
@@ -42,7 +43,7 @@ async function atlas(bytes, spec) {
     texture.needsUpdate = true;
     return texture;
   }
-  const bitmap = await createImageBitmap(new Blob([bytes], {type:'image/webp'}),
+  const bitmap = await createImageBitmap(new Blob([bytes], {type:spec.compactCharts?'image/avif':'image/webp'}),
     {imageOrientation:'none', premultiplyAlpha:'none', colorSpaceConversion:'none'});
   if (bitmap.width !== spec.width || bitmap.height !== spec.height) {
     bitmap.close();
@@ -63,14 +64,18 @@ async function atlas(bytes, spec) {
 function basePage(header, decoded, layout, first, map, fields) {
   const {triangles:n, width:w, height:h} = layout;
   const position = new Uint16Array(n*9), uv = new Uint16Array(n*6);
+  const pitch=layout.compactCharts?4:6, border=(pitch-3)/2;
+  // Quarter-texel units keep both corners and midpoint samples exactly
+  // centered in charts without a guard border.
+  if (layout.compactCharts) map.repeat.set(65535/(4*w),65535/(4*h));
   for (let i=0; i<n; i++) {
-    const x = (i % (w/6))*6, y = Math.floor(i/(w/6))*6;
+    const x = (i % (w/pitch))*pitch, y = Math.floor(i/(w/pitch))*pitch;
     for (let k=0; k<3; k++) {
       const v = i*3+k;
       const id = decoded.getUint32(header.vertices*6+((first+i)*3+k)*4, true);
       for (let j=0; j<3; j++) position[3*v+j] = decoded.getUint16(6*id+2*j, true);
-      uv[v*2] = Math.round((x+(k===1 ? 4.5 : 1.5))*65535/w);
-      uv[v*2+1] = Math.round((y+(k===2 ? 4.5 : 1.5))*65535/h);
+      uv[v*2] = Math.round((x+border+(k===1?3:0))*(layout.compactCharts?4:65535/w));
+      uv[v*2+1] = Math.round((y+border+(k===2?3:0))*(layout.compactCharts?4:65535/h));
     }
   }
   const geometry = new THREE.BufferGeometry();
@@ -224,6 +229,18 @@ function controls(rig,showConfidence) {
   rig.setVisible(true);
 }
 
+async function loadBasis({parent, child, links, stream}) {
+  let header;
+  for await (const chunk of readBase((await get('parent.mvm')).body,stream,{timeSliceMs:3})) {
+    if (chunk.type==='header') header=chunk.header;
+    if (chunk.type==='geometry') {
+      const bytes=new Uint8Array(await (await get('ancestry.bin')).arrayBuffer());
+      return prepareBasis(bytes,links,child,parent,chunk.source,header,{timeSliceMs:3});
+    }
+  }
+  throw Error('Missing overview geometry');
+}
+
 async function start() {
   const renderer = new THREE.WebGLRenderer({canvas:$('view'), antialias:true});
   if (!supportsGpuPatches(THREE,renderer)) throw Error('High-precision WebGL2 is required');
@@ -233,8 +250,16 @@ async function start() {
   const cfg = await (await get('config.json')).json();
   const index = await readIndex((await get('index.json')).body,cfg.index);
   const pages = [];
-  let header, source, decoded, fields, profile, first=0;
-  for await (const chunk of readBase((await get('scene.mvm')).body,cfg.base)) {
+  let header, source, decoded, fields, profile, roots, first=0;
+  const overview = new MeshTransition(reduced ? 0 : 500);
+  const baseAmount = {value:1};
+  let basis;
+  if (cfg.hierarchy) {
+    $('position').min = '-1';
+    $('overviewHint').hidden = false;
+    basis = await loadBasis(cfg.hierarchy);
+  } else overview.position=1;
+  for await (const chunk of readBase((await get('scene.mvm')).body,cfg.base,{basis,timeSliceMs:3})) {
     if (chunk.type === 'header') {
       header = chunk.header;
       group.scale.fromArray(header.extent);
@@ -248,15 +273,24 @@ async function start() {
       }
     } else if (chunk.type === 'geometry') {
       source = chunk.source;
+      roots = chunk.roots;
+      basis = undefined;
       decoded = new DataView(source);
     } else {
       const layout = header.pages[chunk.page];
       const page = basePage(header,decoded,layout,first,await atlas(chunk.bytes,layout),fields);
+      if (roots) {
+        const coarse=expandParent(source,roots,first,layout.triangles);
+        page.geometry.setAttribute('mvhParent',new THREE.BufferAttribute(coarse,3,true));
+        // A page may move outside its fine bounding sphere during collapse.
+        page.frustumCulled=false;
+      }
       pages.push(page);
       group.add(page);
       first += layout.triangles;
     }
   }
+  roots = undefined;
   // Keep compressed geometry only for active tiles. Re-entering L2 can
   // replay the small ranges through the same authentication and decoder
   // after the renderer has released the larger L2 buffers.
@@ -292,6 +326,7 @@ async function start() {
   for (const page of pages) {
     installLighting(page.material,rig,page,'base');
     installBaseWire(page.material,style);
+    if (cfg.hierarchy) installParentMorph(page.material,baseAmount);
   }
   controls(rig,showConfidence);
 
@@ -360,7 +395,7 @@ async function start() {
       try {
         const {stream,createEditView}=await (topology ??= openTopology());
         if (local.aborted) return;
-        editIt ??= stream.edits(tile.id,{signal:local,onRow(row) {
+        editIt ??= stream.edits(tile.id,{signal:local,parentIndices:canonicalIndices(parts[1]),onRow(row) {
           editRow=row;
           editCount=row.batches.length;
         }});
@@ -458,7 +493,7 @@ async function start() {
       } finally { entry.busy = false; pending--; }
     };
     entry.frame = dt => {
-      const ceiling=Number($('position').value);
+      const ceiling=overview.position===1 ? Math.max(0,Number($('position').value)) : 0;
       const target=entry.goal===2 && clock.position===2 && ceiling===2 ?
         editCount*Number($('editPhase').value)/100 : 0;
       let held=false, transitioning=false, extra=0;
@@ -542,6 +577,15 @@ async function start() {
       if (!t.goal && !v.level) { t.dispose(); active.delete(id); }
     }
     for (const page of pages) count[0] += page.flush();
+    if (cfg.hierarchy) {
+      // Move the shared base only when every visible patch has rejoined it.
+      // In the opposite direction, hold all patches at zero until the base
+      // reaches its exact endpoint, including mid-transition reversals.
+      const limit = count[1]+count[2] ? 1 : Math.min(1,1+Number($('position').value));
+      const state = overview.advance(1,1,dt,limit);
+      baseAmount.value = state.level ? state.amount : 0;
+      moving += Number(state.active);
+    }
     for (const p of plan.patches) {
       if (pending>=2) break;
       const t = active.get(p.id);
