@@ -73,9 +73,13 @@ meshsplat-lod verify runs/base.mvm runs/detail/manifest.json
   offline. For each predictor and width the encoder also tests coding
   parity together with up to six leading bits. The middle bits remain
   packed. An extra table survives only if it pays for itself.
-  `--exhaustive` compares all 18 traversal profiles and a range of
-  coordinate dictionary thresholds over the complete mesh. This can
-  take hours on large inputs. The decoder reads only the winner.
+  `--exhaustive` compares all 18 traversal profiles on the complete
+  mesh. With `--passes` enabled, it then revisits the winning traversal
+  using measured costs for the sign and leading bits of each residual.
+  It also tries coordinate peaks relative to nearby values, then mixes
+  promising dictionaries across axes. Each change has to reduce the
+  complete byte count including tables. This can take hours on large
+  inputs. The decoder reads only the winner.
 * **MVH1 links.** The encoder groups vertices by their surviving representative
   and records local neighbor ordinals along connected paths to it. Roots
   mark existing values in canonical order. After decoding the finer mesh,

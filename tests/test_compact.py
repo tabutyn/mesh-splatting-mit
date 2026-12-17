@@ -213,3 +213,47 @@ def test_exhaustive_is_bounded_by_the_sampled_winner():
     encoded = encode_geometry(q, f, exhaustive=True)
     assert len(encoded) <= len(encode_geometry(q, f))
     np.testing.assert_array_equal(decode_geometry(encoded, len(q), len(f))[1], f)
+
+
+def test_local_peaks_exclude_their_center_and_preserve_endpoints():
+    q = np.full((512, 3), [1, 30000, 65534], dtype="<u2")
+    q[0] = [2, 29999, 65533]  # nearby singletons should not consume entries
+    for axes in _coordinates.local_dictionaries(q):
+        for i, axis in enumerate(axes):
+            np.testing.assert_array_equal(axis, [0, q[-1, i], 65535])
+        data = _coordinates.serialize(axes)
+        parsed, used = _coordinates.parse(data)
+        assert used == len(data)
+        assert _coordinates.serialize(parsed) == data
+
+
+def test_fitted_prices_use_measured_sign_categories_and_raw_fallback():
+    from meshsplat._optimal import suffix_prices
+    weights = np.zeros((224, 256), np.int32)
+    weights[5, 2] = 3072
+    weights[5, 3] = 1024
+    cost = suffix_prices(weights)
+    assert cost[5, 2] < cost[5, 3] == 2*256
+    assert cost[5, 0] > cost[5, 3]
+    assert np.all(cost[3] == 3*256)
+    assert np.all(cost[10] == 7*256)
+    assert np.all(cost[32] == 0)
+
+
+def test_exhaustive_refit_with_parent_and_anisotropic_coordinates():
+    pytest.importorskip("numba")
+    rng = np.random.default_rng(31)
+    q = rng.integers(0, 65536, (4096, 3), dtype="<u2")
+    q[:, 0] //= 128
+    q[:, 1] &= 0xff00
+    q[:, 2] %= 9
+    a = rng.integers(0, 320, 1500, dtype="<u4")*8
+    f = np.stack([a, a+127, a+257], axis=1)
+    mask = np.arange(len(q)) % 7 == 0
+    normal = encode_geometry(q, f, passes=2, inherited=mask)
+    result = encode_geometry(q, f, passes=2, inherited=mask, exhaustive=True)
+    assert len(result) <= len(normal)
+    assert result[8] & 4
+    vertices, faces = decode_geometry(result, len(q), len(f), basis=(mask, q[mask]))
+    np.testing.assert_array_equal(vertices, q)
+    np.testing.assert_array_equal(faces, f)

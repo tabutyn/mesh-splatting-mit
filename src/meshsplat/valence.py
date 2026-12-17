@@ -5,7 +5,7 @@ reproduce the search. Positions, triangle IDs, winding and corner order are
 all bit-exact. Each block depends only on the shared model.
 """
 
-from itertools import product
+from itertools import chain, product
 import struct
 import zlib
 
@@ -156,6 +156,24 @@ def _topology(faces, vertices, profile, passes):
     return weights, data
 
 
+def _refit_suffixes(faces, profile, weights, data, passes):
+    """Reprice the winning traversal using its measured residual distribution."""
+    from . import _optimal
+    size = len(data) + len(entropy.tables(weights))
+    for _ in range(passes):
+        if len(weights) == _CONTEXTS:
+            break
+        cost = _optimal.prices(weights[:_CONTEXTS])
+        extra = _optimal.suffix_prices(weights[_CONTEXTS:])
+        model, trial, _ = _section(
+            faces, lambda b: _optimal.encode(b, profile, cost, extra), suffixes=True)
+        total = len(trial) + len(entropy.tables(model))
+        if total >= size:
+            break
+        size, weights, data = total, model, trial
+    return weights, data
+
+
 def _position_section(positions, inherited, exhaustive):
     """Include the actual inherited mask, aliases and table sizes in the cost."""
     def candidate(axes):
@@ -164,18 +182,41 @@ def _position_section(positions, inherited, exhaustive):
         dictionary = coordinates.serialize(axes)
         return len(dictionary)+len(entropy.tables(model))+len(data), dictionary, model, data
 
-    best = candidate(_choose_axes(positions))
-    if exhaustive:
-        seen = {best[1]}
-        for threshold in (None, 1, 2, 3, 4, 5, 6, 8, 12, 16, 24, 32, 48, 64, 128):
-            axes = [] if threshold is None else coordinates.dictionary(positions, threshold)
-            serialized = coordinates.serialize(axes)
-            if serialized in seen:
-                continue
-            seen.add(serialized)
-            result = candidate(axes)
-            if result[0] < best[0]:
-                best = result
+    axes = _choose_axes(positions)
+    best = candidate(axes)
+    if not exhaustive:
+        return best[1:]
+    seen = {best[1]}
+    ranked = [(best[0], axes)] if axes else []
+
+    def consider(trial):
+        nonlocal best, axes
+        serialized = coordinates.serialize(trial)
+        if serialized in seen:
+            return
+        seen.add(serialized)
+        result = candidate(trial)
+        if result[0] < best[0]:
+            best, axes = result, trial
+        return result[0]
+
+    thresholds = (1, 2, 3, 4, 5, 6, 8, 12, 16, 24, 32, 48, 64, 128)
+    absolute = (coordinates.dictionary(positions, t) for t in thresholds)
+    local = coordinates.local_dictionaries(positions) if len(positions) >= 256 else ()
+    consider([])
+    for trial in chain(absolute, local):
+        size = consider(trial)
+        if size is not None:
+            ranked.append((size, trial))
+    # A long axis and a short one need not share a threshold. Compare
+    # complete streams because the hit masks couple the three predictors.
+    if axes:
+        finalists = sorted(ranked, key=lambda r: r[0])[:12]
+        for i in range(3):
+            for _, trial in finalists:
+                mixed = axes.copy()
+                mixed[i] = trial[i]
+                consider(mixed)
     return best[1:]
 
 
@@ -215,6 +256,7 @@ def encode_geometry(positions, faces, *, passes=0, inherited=None, exhaustive=Fa
             total = len(data)+len(entropy.tables(trial))
             if total < size:
                 profile, f_model, f_data, size = other, trial, data, total
+        f_model, f_data = _refit_suffixes(faces, profile, f_model, f_data, passes)
     flags = int(bool(dictionary)) | (2 if inherited is not None else 0) | (4 if len(f_model) > _CONTEXTS else 0)
     meta = bytes((flags, *profile)) + dictionary
     f_model[:_CONTEXTS] += p_model

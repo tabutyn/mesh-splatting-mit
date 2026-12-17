@@ -20,6 +20,23 @@ def dictionary(positions, threshold):
     return axes
 
 
+def local_dictionaries(positions):
+    """Try peaks relative to nearby bins on each axis of a nonuniform grid."""
+    hist = np.stack([np.bincount(col, minlength=65536) for col in positions.T])
+    # The global contribution keeps isolated, low-count outliers from
+    # earning a two-byte entry just because their surroundings are empty.
+    floor = hist.mean(axis=1, keepdims=True) / 5
+    for radius in (16, 64, 256):
+        padded = np.pad(hist, ((0, 0), (radius+1, radius)))
+        prefix = np.cumsum(padded, axis=1)
+        span = 2*radius+1
+        nearby = (prefix[:, span:]-prefix[:, :-span]-hist) / (span-1)
+        for threshold in (2, 3, 4, 5, 6, 8, 12, 16, 24, 32):
+            peaks = hist > np.maximum(2, (nearby+floor)*threshold)
+            yield [np.r_[0, np.flatnonzero(row[1:-1])+1, 65535].astype("<u2")
+                   for row in peaks]
+
+
 def serialize(axes):
     return b"".join(struct.pack("<H", len(axis)-2) + axis[1:-1].tobytes() for axis in axes)
 
