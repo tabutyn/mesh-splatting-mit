@@ -2,5 +2,7 @@ include docs/*.md
 include docs/comparison.png
 include tests/*.py
 include tests/*.mjs
+include tests/browser/package.json
+include tests/browser/package-lock.json
 include web/*.mjs
 include examples/benchmark_progressive.py

@@ -158,5 +158,5 @@ stereo depth. Report silhouettes, newly opened holes and unsupported
 pixels separately. Moving water, reflections and vegetation can change
 between captures. A low image error at the fitted sun does not by itself
 validate the appearance under a different sun. See the
-[coverage pass](occlusion.md#optional-fallback-for-uncovered-pixels) for handling
+[coverage pass](occlusion.md#stencil-fallback-for-uncovered-pixels) for handling
 disputed surfaces at a silhouette.

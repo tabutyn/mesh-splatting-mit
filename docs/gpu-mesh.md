@@ -397,7 +397,7 @@ material overhead and driver allocations.
 ## Validate locally
 
 Run `pytest tests/test_browser_stream.py tests/test_gpu_mesh.py` with
-Node 22 or later. The tests cover both base encodings, all edge split
+Node 22 or later. The tests cover base decoding, all edge split
 patterns, transfer detachment, folds, shared boundaries and compact
 equivalence. The edit tests cover disjoint claims, masked faces, exact
 rollback and the packed precision layer. The optional WebGL2 test also needs `MESHSPLAT_CHROME`
@@ -406,3 +406,13 @@ local Three.js directory containing `three.module.js` and
 `three.core.js`. It uses a temporary profile, loopback fixture server
 and software WebGL2 to compare rendered pixels, shadows and reversals.
 It does not measure native GPU throughput.
+
+For example, on Windows with Chrome installed, run these commands from the
+repository root in the virtual environment used for the quick start.
+
+```powershell
+npm ci --prefix tests/browser --ignore-scripts --no-audit --no-fund
+$env:MESHSPLAT_CHROME = Join-Path $env:ProgramFiles 'Google/Chrome/Application/chrome.exe'
+$env:MESHSPLAT_THREE = (Resolve-Path tests/browser/node_modules/three/build).Path
+python -m pytest -q tests/test_gpu_mesh.py::test_webgl_vertex_pulling
+```

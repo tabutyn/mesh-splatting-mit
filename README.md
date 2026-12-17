@@ -37,6 +37,11 @@ The demo generates analytic sphere images with a separate ray tracer. It
 fits eight views, evaluates the ninth, and writes a side-by-side comparison,
 metrics, a model, and a textured mesh. No dataset download is needed.
 
+The quick start runs on a CPU. Tests for optional features skip when their
+dependencies are missing. Use Node.js 22 or newer for the JavaScript tests.
+See [browser test setup](docs/gpu-mesh.md#validate-locally) for WebGL2 and
+[CUDA setup](docs/cuda.md) for NVIDIA acceleration.
+
 ## Stream a fitted model
 
 The [progressive format](docs/progressive.md) sends the exact mesh and
