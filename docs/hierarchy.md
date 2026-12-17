@@ -149,7 +149,6 @@ for await (const step of readBase(await getBody('base.mvm'), child.stream,
 
 The host supplies the drawing and upload functions. Use a normalized
 unsigned 16-bit child position attribute with one triple per corner.
-The [local inspector](inspector.md) shows a complete Three.js integration.
 For large models, decode in a worker, bound the number of waiting pages,
 and stage GPU uploads across frames. A decoded block is a progress event.
 Wait for the complete verified geometry before transferring surface ownership.

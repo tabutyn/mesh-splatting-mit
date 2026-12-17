@@ -24,8 +24,6 @@ Choose a tile with two levels. Repeat `--tile` to sample more, or omit
 it to process all L2 tiles. Use a new output directory for each experiment.
 The command prints a `topology` descriptor with the index size and SHA-256.
 Point its URL at the deployed manifest and keep the bundles beside it.
-The [local inspector](inspector.md#inspect-a-topology-package) can read
-the package directly.
 
 ### Stream the directory by tile
 

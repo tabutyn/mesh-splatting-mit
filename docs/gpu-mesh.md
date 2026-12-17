@@ -99,8 +99,8 @@ function accept(data) {
 }
 
 let shown = 0;
-function frame(requested, elapsedMs, inspectorCeiling = 2) {
-  const state = clock.advance(requested, parts.length, elapsedMs, inspectorCeiling);
+function frame(requested, elapsedMs, levelCeiling = 2) {
+  const state = clock.advance(requested, parts.length, elapsedMs, levelCeiling);
   const {level, amount} = state;
   if (shown !== level) {
     if (!shown) coverage.cover(parts[0].ids);
@@ -204,8 +204,8 @@ integer texture. The host owns all color maps, the base mesh and any
 lighting resources. A texture shared by two levels must remain available
 until both have released it.
 
-The [local example](../examples/inspect.mjs) uses `PatchPhotos` from
-`multiview-transition.mjs` for a single tile with a one-photo budget.
+Use `PatchPhotos` from `multiview-transition.mjs` to manage a single tile
+with a one-photo budget.
 Pass the validated tile's levels and a callback that rebinds every
 resident draw using `slots[0]` and `slots[1]`. Install decoded color maps
 with `install(level, map)`. Call `advance(photoLevel, elapsedMs, animate)`

@@ -229,7 +229,7 @@ fold persists, it pins just the affected corners and rechecks adjacent faces.
 The command verifies the local package and prints a descriptor for
 `index.json`. Serve that file, `edit-pages.bin` and the listed edit bundles
 with HTTP range support. Keep `manifest.json` for offline verification and
-[compare the decoded result](inspector.md) before publishing. The default
+compare the decoded result with your source before publishing. The default
 12-row pages are independent, so the viewer can request nearby changes
 without decoding all preceding tiles.
 

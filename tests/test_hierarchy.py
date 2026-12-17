@@ -3,7 +3,6 @@
 import gzip
 import json
 from pathlib import Path
-import runpy
 import shutil
 import subprocess
 
@@ -122,20 +121,8 @@ def test_parent_matches_exact_morph_endpoint(tmp_path):
     assert finer["ancestry"]["bytes"] == links.stat().st_size
     updated, vx, fx, _, _ = _read_encoded(refinement)
     assert updated["inheritance"]["linksSha256"] == info["ancestry"]["sha256"]
-    # Allowlisted inspector URLs must use the child's final hash and the
-    # independently verified parent. Header strings cannot add local files.
-    resources = runpy.run_path(str(Path(__file__).parents[1]/"examples"/"inspect_mesh.py"))["resources"]
-    for name in ("three.module.js", "three.core.js"):
-        (tmp_path/name).write_text("// fixture")
-    manifest = tmp_path/"index.json"
-    manifest.write_text(json.dumps(dict(format="MVD1", baseSha256=finer["sha256"], bundles=[])))
-    with pytest.raises(ValueError, match="both --parent"):
-        resources(refinement, manifest, tmp_path)
-    files = resources(refinement, manifest, tmp_path, parent_mesh=parent, links=links)
-    cfg = json.loads(files["config.json"])["hierarchy"]
-    assert cfg["parent"]["sha256"] == cfg["stream"]["sha256"] == info["sha256"]
-    assert cfg["child"]["sha256"] == cfg["links"]["childSha256"] == finer["sha256"]
-    assert files["ancestry.bin"] == links.read_bytes() and files["parent.mvm"] == parent
+    assert finer["ancestry"]["parentSha256"] == info["sha256"]
+    assert finer["ancestry"]["childSha256"] == finer["sha256"]
     np.testing.assert_array_equal(vx, xyz)
     np.testing.assert_array_equal(fx, faces)
     compact(refinement, tmp_path/"flattened.mvm")

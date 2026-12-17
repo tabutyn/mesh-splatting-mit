@@ -36,7 +36,6 @@ jobs:
       - run: meshsplat-webmesh runs/fused/mesh.npz runs/textured --predict --out runs/scene.mvm
       - run: meshsplat-relight --help
       - run: meshsplat-occlusion --help
-      - run: node --check examples/inspect.mjs
       - name: Trace the demo sky and check the field binding
         if: runner.os == 'Windows'
         run: |
@@ -67,7 +66,7 @@ jobs:
           'texture' in t['levels'][1] for t in m['tiles'])"
       - name: Check installed kernel sources
         run: python -c "from importlib.resources import files; assert all((files('meshsplat') / (name + '.cu')).is_file() for name in ('cuda', 'gpu_bake', 'gpu_geometry', 'stereo', 'detail', 'sky'))"
-      - name: Exercise WebGL2 and inspect the two-level demo in Chrome
+      - name: Exercise the WebGL2 mesh renderer in Chrome
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -75,5 +74,4 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $env:MESHSPLAT_CHROME = Join-Path $env:ProgramFiles 'Google/Chrome/Application/chrome.exe'
           $env:MESHSPLAT_THREE = (Resolve-Path tests/browser/node_modules/three/build).Path
-          $env:MESHSPLAT_DEMO = (Resolve-Path runs).Path
-          python -m pytest -q -s tests/test_gpu_mesh.py::test_webgl_vertex_pulling tests/test_inspector.py::test_inspector_browser
+          python -m pytest -q -s tests/test_gpu_mesh.py::test_webgl_vertex_pulling

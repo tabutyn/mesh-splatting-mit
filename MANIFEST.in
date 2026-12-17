@@ -3,7 +3,4 @@ include docs/comparison.png
 include tests/*.py
 include tests/*.mjs
 include web/*.mjs
-include examples/inspect_mesh.py
 include examples/benchmark_progressive.py
-include examples/inspect.html
-include examples/inspect.mjs

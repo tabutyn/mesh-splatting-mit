@@ -127,19 +127,14 @@ For gaps, thin surfaces or a canopy that looks too smooth, try the
 experimental [MVD2 topology layer](docs/edits.md). It uses calibrated stereo
 to change connectivity, open verified gaps and fit the retained surface.
 The browser streams independent batches followed by optional precision
-bits. Compare the result with the original in the [local inspector](docs/inspector.md)
-and [measure transfer costs](docs/edit-benchmark.md) before enabling it.
+bits. Compare the decoded geometry to the original and
+[measure transfer costs](docs/edit-benchmark.md) before enabling it.
 
 The [canopy encoder](docs/adaptive-surface.md#encoding-tree-crowns)
 fits multiple depth layers and bisects shared edges with additional
 camera evidence. It can also process all fine tiles without a color filter.
 
-## Inspect a streamed mesh
-
-The [local inspector](docs/inspector.md) opens your own package in a
-browser. Orbit the model, inspect wire edges and displaced vertices,
-and pause either transition. The example uses the
-same public modules that applications can import directly.
+## Render a streamed mesh
 
 The [WebGL2 adapter](docs/gpu-mesh.md) constructs each new vertex from its
 two parents and a signed displacement in the vertex shader. Animate the
