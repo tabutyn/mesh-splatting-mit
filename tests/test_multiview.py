@@ -7,6 +7,7 @@ import pytest
 
 from meshsplat.colmap import read_scene
 from meshsplat.demo import make_scene
+from meshsplat.fusion import fuse
 from meshsplat.multiview import Pairs, _image_names, sweep
 
 
@@ -33,6 +34,35 @@ def test_sorted_depth_archive_for_every_view(tmp_path):
             assert depth.max() <= row["far"]*(1+1e-6)
     with pytest.raises(ValueError, match="empty"):
         sweep(tmp_path, output)
+
+
+def test_calibrated_views_without_sparse_points(tmp_path):
+    make_scene(tmp_path, 80)
+    (tmp_path / "sparse/0/points3D.txt").unlink()
+    frames, points = read_scene(tmp_path)
+    assert not points
+    depths = tmp_path / "depths"
+    info = sweep(tmp_path, depths, max_side=64, planes=32, supports=3,
+                 depth_range=(3., 6.), exclude=[frames[0].name])
+    assert len(info["frames"]) == len(frames)-1
+    for row in info["frames"]:
+        assert (row["near"], row["far"]) == (3., 6.)
+        assert row["valid"] > 100
+        assert frames[0].name not in row["neighbors"]
+        assert row["name"] not in row["neighbors"]
+    result = fuse(tmp_path, depths, tmp_path / "mesh", voxel_size=.08)
+    assert result["contributing_cameras"] >= 3 and result["faces"] > 100
+
+
+def test_depth_range_requires_valid_bounds_and_distinct_views(tmp_path):
+    make_scene(tmp_path, 64)
+    frames, _ = read_scene(tmp_path)
+    for interval in [(0, 1), (2, 2), (4, 2), (1, np.inf), (np.nan, 5)]:
+        with pytest.raises(ValueError, match="depth range"):
+            Pairs(frames, {}, depth_range=interval)
+    frames[1].camera = frames[0].camera
+    with pytest.raises(ValueError, match="distinct camera"):
+        Pairs(frames[:2], {}, depth_range=(3., 6.)).select(0, 1)
 
 
 def test_no_baseline_or_missing_sparse_input(tmp_path):

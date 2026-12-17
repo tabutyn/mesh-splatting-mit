@@ -32,7 +32,6 @@ meshsplat = ["*.cu"]
 [project.scripts]
 meshsplat = "meshsplat.cli:main"
 meshsplat-depth = "meshsplat.multiview:main"
-meshsplat-drive = "meshsplat.drive:main"
 meshsplat-detail-stream = "meshsplat.detail_stream:main"
 meshsplat-fuse = "meshsplat.fusion:main"
 meshsplat-support = "meshsplat.support:main"

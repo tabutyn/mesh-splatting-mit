@@ -1,10 +1,10 @@
 # Reconstruct a complete camera set
 
 Use an undistorted COLMAP scene with `images/`, optional `masks/`, and
-`sparse/0/` containing cameras, images and sparse 3D points. See the
-[scene layout](../README.md#fit-your-own-scene). All camera poses and
-points must share one world frame. Each nonzero mask pixel is valid.
-Disconnected flights require a joint registration before reconstruction.
+`sparse/0/` containing camera intrinsics and image poses. See the
+[scene layout](../README.md#fit-your-own-scene). All camera poses and any
+sparse points must share one world frame. Each nonzero mask pixel is valid.
+Use overlapping views taken from distinct camera centers.
 
 ## Run
 
@@ -24,13 +24,21 @@ For CPU reconstruction, omit both `--backend cuda` flags and stop after
 the photo bake. The last command fits the optional directional model on
 CUDA. The photo bake and directional fit both consume the same fused mesh.
 
+If you have calibrated photos without a sparse point cloud, provide the
+nearest and farthest depths to search along each camera's optical axis.
+For example, for a subject between 2 and 10 scene units away, use
+`meshsplat-depth data/scene --out runs/depths --depth-range 2 10`.
+This interval applies to every reference view and overrides sparse points.
+The fusion and texturing commands remain the same.
+
 ## How it works
 
-1. **View selection.** Every photo becomes a reference. Project the sparse
-   points into its frustum and expand the 1st–99th percentile range of
-   positive camera depths. Rank nearby cameras by shared projections, lateral
-   baseline, distance and viewing direction. This also works with stripped
-   COLMAP observation tracks. Sparse points provide bounds and overlap.
+1. **View selection.** Every photo becomes a reference. By default, project
+   sparse points into its frustum and expand the 1st–99th percentile range
+   of positive camera depths. With an explicit depth range, sample the
+   frustum at several depths to estimate overlap. Both paths rank nearby
+   cameras by shared projections, lateral baseline, distance and viewing
+   direction. Neither requires feature tracks.
 2. **Stereo.** For each inverse-depth plane, warp support pixels into the
    reference view. Compare 5×5 luminance patches with masked, zero-mean
    normalized cross-correlation and a bounded mean-intensity penalty.
@@ -45,10 +53,10 @@ CUDA. The photo bake and directional fit both consume the same fused mesh.
    camera-facing tangent planes and aggregate observations per camera per
    voxel. At grazing angles, check whether inverse depths change linearly
    along the image rays before accepting a large depth gradient. This
-   preserves oblique surfaces without assuming a level road or a fixed up
-   axis. In overlapping blocks, compute a weighted signed-distance field,
-   extract its supported zero crossings with marching cubes and join block
-   boundaries. Remove components smaller than `--min-component` triangles.
+   preserves oblique surfaces. In overlapping blocks, compute a weighted
+   signed-distance field, extract its supported zero crossings with marching
+   cubes and join block boundaries. Remove components smaller than
+   `--min-component` triangles.
    There is no preferred up axis. Vertical walls and multiple surfaces on
    the same line can survive when the photos support them.
 5. **Appearance.** [Bake the original photos](baking.md) onto triangle

@@ -30,8 +30,6 @@ jobs:
       - run: python -m pytest -q
       - run: meshsplat demo --width 384 --steps 0 --out runs/demo
       - run: meshsplat survey --help
-      - run: python -m meshsplat.drive_demo --out runs/road-demo
-      - run: meshsplat-drive runs/road-demo/input/rig.json --out runs/road-import --window 0.15 --near 2.3 --far 15
       - run: meshsplat-depth runs/demo/scene --out runs/depths --max-side 96 --planes 48
       - run: meshsplat-fuse runs/demo/scene runs/depths --out runs/fused --voxel-size 0.05
       - run: meshsplat-bake runs/demo/scene runs/fused/mesh.npz --out runs/textured

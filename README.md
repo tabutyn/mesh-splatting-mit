@@ -6,12 +6,6 @@ GLB. This independent [MIT-licensed](LICENSE) implementation uses NumPy,
 SciPy, Pillow and scikit-image. Optional CUDA kernels accelerate multiview
 stereo, geometry gradients, appearance fitting and photo projection.
 
-**Reconstructing roads from a vehicle?** The [calibrated drive guide](docs/drives.md)
-accepts posed camera rigs, moving monocular cameras and KITTI odometry
-sequences. Try `python -m meshsplat.drive_demo --out runs/road` after
-installing the multiview dependencies to build a textured road from eight
-synthetic images and measure its height error.
-
 ![Same held-out camera with vertex shading, residual face texture, and ray-traced target](docs/comparison.png)
 
 **Left to right** · Vertex shading alone, fitted face texture, reference.
@@ -67,9 +61,11 @@ support progressive overviews before loading the full mesh and geometry LODs.
 
 ## Reconstruct from multiview photos
 
-The following example reconstructs a new mesh from the demo images. It uses
-all nine views and only needs the cameras, photos and sparse points created
-above. The test extra already includes the multiview dependencies.
+Use overlapping photos with known camera intrinsics and poses. The following
+example uses all nine demo views and estimates the stereo depth range from
+sparse points. With calibrated images alone, pass `--depth-range NEAR FAR`
+to `meshsplat-depth` in the same units as the camera poses. The test extra
+already includes the multiview dependencies.
 
 ```sh
 python -m pip install -e ".[multiview]"
@@ -199,7 +195,7 @@ data/scene/
   sparse/0/
     cameras.txt       # or cameras.bin
     images.txt        # or images.bin
-    points3D.txt      # optional with --mesh
+    points3D.txt      # optional for fit --mesh or depth --depth-range
 ```
 
 ```sh
