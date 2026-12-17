@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {createHash} from 'node:crypto';
-import {readBase} from '../web/stream.mjs';
+import {fetchGeometryPrefix,openDetail,readBase} from '../web/stream.mjs';
 import {decodeValence,ValenceDecoder} from '../web/valence.mjs';
 import {checkChartImage} from '../web/base-charts.mjs';
 
@@ -98,3 +98,52 @@ await assert.rejects(async()=>{
 assert.equal(seen,1);
 assert.ok(server.cancelled());
 assert.ok(server.read()<input.length);
+
+// Direct upgrades must never request the parent atlases as a side effect.
+const originalFetch=globalThis.fetch;
+const end=offset+geometry.bytes;
+const url='https://example.invalid/parent.mvm';
+const prefix=input.subarray(0,end);
+const range='bytes 0-'+(end-1)+'/'+input.length;
+const reply=(data=prefix,headers={})=>new Response(data,{
+  status:206,headers:{'Content-Range':range,...headers},
+});
+try {
+  let calls=0;
+  globalThis.fetch=async (path,init)=>{
+    calls++;
+    assert.equal(path,url);
+    assert.equal(init.headers.Range,'bytes=0-'+(end-1));
+    assert.equal(init.redirect,'error');
+    return reply();
+  };
+  await assert.rejects(fetchGeometryPrefix(url,transfer,{signal:AbortSignal.abort()}),{name:'AbortError'});
+  await assert.rejects(fetchGeometryPrefix(url,{...transfer,segments:[]}));
+  assert.equal(calls,0);
+  const {source,header}=await fetchGeometryPrefix(url,transfer);
+  assert.equal(calls,1);
+  assert.equal(sha(source),digest);
+  assert.equal(header.triangles,info.triangles);
+  const index={format:'MVD1',baseSha256:transfer.sha256,baseTriangles:header.triangles,tiles:[],bundles:[]};
+  assert.throws(()=>openDetail(header,source,transfer,index,()=>{}),/does not match the base/);
+  for (const invalid of [
+    reply(prefix,{'Content-Range':range+'0'}),
+    reply(prefix,{'Content-Encoding':'gzip'}),
+    reply(prefix,{'Content-Length':String(end+1)}),
+    reply(input.subarray(0,end-1)),reply(input.subarray(0,end+1)),
+    new Response(null,{status:416}),
+  ]) {
+    globalThis.fetch=async()=>invalid;
+    await assert.rejects(fetchGeometryPrefix(url,transfer));
+  }
+  const damaged=Uint8Array.from(prefix);
+  damaged[end-1]^=1;
+  globalThis.fetch=async()=>reply(damaged);
+  await assert.rejects(fetchGeometryPrefix(url,transfer),/Corrupt segment/);
+  const ignored=serve();
+  globalThis.fetch=async()=>new Response(ignored.stream);
+  assert.equal(sha((await fetchGeometryPrefix(url,transfer)).source),digest);
+  assert.ok(ignored.cancelled() && ignored.read()<input.length);
+} finally {
+  globalThis.fetch=originalFetch;
+}

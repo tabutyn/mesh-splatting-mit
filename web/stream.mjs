@@ -199,39 +199,84 @@ function restore(bytes, header) {
   }
 }
 
+function baseDescriptor(transfer, {maxGeometryBytes=128*MiB, maxPagePixels=8192**2, signal}) {
+  signal?.throwIfAborted();
+  const digest = transfer?.sha256;
+  check(transfer?.format === 'MVS1' && hash(digest) && Array.isArray(transfer.segments) &&
+    integer(transfer.segments.length, 3, 65536) && integer(maxGeometryBytes, 1, 512*MiB) &&
+    integer(maxPagePixels, 1, 16383**2), 'Invalid transfer descriptor');
+  const parts = Array.from(transfer.segments, (p, i) => {
+    check(hash(p?.sha256) && integer(p.bytes, i ? 1 : 9,
+      i ? (i === 1 ? maxGeometryBytes : 96*MiB) : 4*MiB+8), 'Invalid transfer segment');
+    const part={bytes:p.bytes,sha256:p.sha256};
+    if (p.blocks!==undefined) {
+      check(i===1 && Array.isArray(p.blocks) && integer(p.blocks.length,3,2048),
+        'Invalid geometry block directory');
+      part.blocks=Array.from(p.blocks,b=>{
+        check(hash(b?.sha256) && integer(b.bytes,12,MiB+8),'Invalid geometry block');
+        return {bytes:b.bytes,sha256:b.sha256};
+      });
+      check(part.blocks.reduce((sum,b)=>sum+b.bytes,0)===p.bytes,'Incorrect block total');
+    }
+    return part;
+  });
+  return {parts, digest, maxGeometryBytes, maxPagePixels};
+}
+
 /** Authenticate each segment against a trusted MVS1 descriptor. The overall
  * digest identifies the base in that descriptor. It is not rehashed here.
  * Consume through EOF before publishing any model or opening its details. */
-export async function* readBase(stream, transfer,
-  {maxGeometryBytes=128*MiB, maxPagePixels=8192**2, signal, onGeometryBlock, basis, timeSliceMs}={}) {
-  let parts, digest;
+export async function* readBase(stream, transfer, options={}) {
+  let descriptor;
   try {
-    signal?.throwIfAborted();
-    digest = transfer?.sha256;
-    check(transfer?.format === 'MVS1' && hash(digest) && Array.isArray(transfer.segments) &&
-      integer(transfer.segments.length, 3, 65536) && integer(maxGeometryBytes, 1, 512*MiB) &&
-      integer(maxPagePixels, 1, 16383**2), 'Invalid transfer descriptor');
-    parts = Array.from(transfer.segments, (p, i) => {
-      check(hash(p?.sha256) && integer(p.bytes, i ? 1 : 9,
-        i ? (i === 1 ? maxGeometryBytes : 96*MiB) : 4*MiB+8), 'Invalid transfer segment');
-      const part={bytes:p.bytes,sha256:p.sha256};
-      if (p.blocks!==undefined) {
-        check(i===1 && Array.isArray(p.blocks) && integer(p.blocks.length,3,2048),
-          'Invalid geometry block directory');
-        part.blocks=Array.from(p.blocks,b=>{
-          check(hash(b?.sha256) && integer(b.bytes,12,MiB+8),'Invalid geometry block');
-          return {bytes:b.bytes,sha256:b.sha256};
-        });
-        check(part.blocks.reduce((sum,b)=>sum+b.bytes,0)===p.bytes,'Incorrect block total');
-      }
-      return part;
-    });
+    descriptor = baseDescriptor(transfer, options);
   } catch (error) {
     cancel(stream, error);
     throw error;
   }
+  yield* decodeBase(stream, descriptor, options, false);
+}
+
+/** Recover a parent for a direct upgrade without requesting its photo pages.
+ * The result is a geometry dependency only and cannot authorize openDetail. */
+export async function fetchGeometryPrefix(url, transfer, options={}) {
+  const opts = {...options};
+  const descriptor = baseDescriptor(transfer, opts);
+  const {parts} = descriptor;
+  const count = parts[0].bytes + parts[1].bytes;
+  const total = parts.reduce((sum,p)=>sum+p.bytes,0);
+  const span = '0-'+(count-1);
+  const response = await fetch(url, {
+    signal:opts.signal, redirect:'error', headers:{Range:'bytes='+span},
+  });
+  const partial = response.status === 206;
+  if (!response.body || (partial ? (
+    response.headers.get('Content-Range') !== 'bytes '+span+'/'+total ||
+    (response.headers.get('Content-Encoding') ?? 'identity').toLowerCase() !== 'identity' ||
+    (response.headers.get('Content-Length') ?? String(count)) !== String(count)
+  ) : response.status !== 200)) {
+    cancel(response.body);
+    throw new Error('Invalid geometry prefix response');
+  }
+  let header, geometry;
+  for await (const item of decodeBase(response.body, descriptor, opts, partial)) {
+    if (item.type === 'header') header = item.header;
+    if (item.type === 'geometry') {
+      geometry = item;
+      // Servers that ignore Range may send a complete 200 response. Stop
+      // that transfer immediately. For 206, also check EOF at the boundary.
+      if (!partial) break;
+    }
+  }
+  opts.signal?.throwIfAborted();
+  return {header, source:geometry.source, roots:geometry.roots};
+}
+
+async function* decodeBase(stream, {parts, digest, maxGeometryBytes, maxPagePixels},
+  {signal, onGeometryBlock, basis, timeSliceMs}, prefixOnly) {
   let header, source, i = 0, decoder, packed, written=0, blockIndex=0;
-  const lengths=parts.flatMap(p=>p.blocks?p.blocks.map(b=>b.bytes):[p.bytes]);
+  const lengths=(prefixOnly ? parts.slice(0,2) : parts).flatMap(
+    p=>p.blocks?p.blocks.map(b=>b.bytes):[p.bytes]);
   for await (const bytes of split(stream, lengths, signal)) {
     const blocks=parts[i].blocks;
     await authenticate(bytes, blocks?blocks[blockIndex]:parts[i]);
@@ -295,7 +340,7 @@ export async function* readBase(stream, transfer,
     i++;
   }
   signal?.throwIfAborted();
-  completed.set(source, {header, digest});
+  if (!prefixOnly) completed.set(source, {header, digest});
 }
 
 /** Resolve simple filenames next to a caller-selected HTTPS manifest. */

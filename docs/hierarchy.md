@@ -154,6 +154,15 @@ For large models, decode in a worker, bound the number of waiting pages,
 and stage GPU uploads across frames. A decoded block is a progress event.
 Wait for the complete verified geometry before transferring surface ownership.
 
+For a direct upgrade after discarding the overview, use
+`fetchGeometryPrefix(parentUrl, parent.stream, {signal})` from
+[`web/stream.mjs`](../web/stream.mjs). Pass its `source` and `header`
+to `prepareBasis`. This requests the header and geometry in one HTTP range,
+checks each digest and verifies the exact extent of a 206 response. If a
+server ignores the range, the reader cancels the full transfer after
+geometry. A partial parent can supply coordinates but cannot open detail
+tiles. Keep a resident basis across the upgrade to avoid this request.
+
 If a module worker is unavailable, pass `timeSliceMs: 3` to both
 `prepareBasis` and `readBase` with a block-indexed stream. The decoder
 can yield within a block and resume with the same entropy state and
